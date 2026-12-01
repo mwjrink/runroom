@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+use runroom::harness::HarnessAdapterKind;
 use runroom::model::{
     BindAccess, BindMount, BindMountSource, DeviceMount, EnvironmentVariable, ForegroundCommand,
     NetworkMode, PortForward, ResourceLimits, RuntimeKind, RuntimePolicy, WorkspaceName,
@@ -38,9 +39,6 @@ pub struct FileConfig {
     pub launcher: LauncherFileConfig,
     #[serde(default)]
     pub daemon: DaemonFileConfig,
-    /// Transient launch context, never part of the declarative policy.
-    #[serde(skip)]
-    no_worktree: bool,
 }
 
 impl FileConfig {
@@ -90,6 +88,50 @@ impl FileConfig {
         Ok(())
     }
 
+    /// Apply the CLI RPC mode before effective policy is fingerprinted.
+    pub fn override_rpc(
+        &mut self,
+        profile_override: Option<&str>,
+        rpc: Option<bool>,
+    ) -> Result<(), SettingsError> {
+        let Some(rpc) = rpc else {
+            return Ok(());
+        };
+        let profile = profile_override
+            .or(self.launcher.profile.as_deref())
+            .unwrap_or("default");
+        validate_profile_name(profile)?;
+        let configured = self
+            .launcher
+            .profiles
+            .get_mut(profile)
+            .ok_or_else(|| SettingsError::UnknownProfile(profile.to_owned()))?;
+        configured.rpc = Some(rpc);
+        Ok(())
+    }
+
+    /// Select a harness adapter before effective policy is fingerprinted.
+    pub fn override_harness_adapter(
+        &mut self,
+        profile_override: Option<&str>,
+        adapter: Option<HarnessAdapterKind>,
+    ) -> Result<(), SettingsError> {
+        let Some(adapter) = adapter else {
+            return Ok(());
+        };
+        let profile = profile_override
+            .or(self.launcher.profile.as_deref())
+            .unwrap_or("default");
+        validate_profile_name(profile)?;
+        let configured = self
+            .launcher
+            .profiles
+            .get_mut(profile)
+            .ok_or_else(|| SettingsError::UnknownProfile(profile.to_owned()))?;
+        configured.harness_adapter = Some(adapter);
+        Ok(())
+    }
+
     /// Apply CLI mappings before validating the final effective host ports.
     pub fn override_port_forwards(
         &mut self,
@@ -116,16 +158,16 @@ impl FileConfig {
         Ok(())
     }
 
-    /// Select the exact directory without changing declarative profile policy.
+    /// Force exact-directory routing without changing declarative profile policy.
     pub fn override_launch_mode(
         &mut self,
         profile_override: Option<&str>,
-        no_worktree: bool,
+        exact_directory: bool,
     ) -> Result<(), SettingsError> {
-        if !no_worktree {
+        if !exact_directory {
             return Ok(());
         }
-        self.launcher.name = None;
+        self.launcher.worktree = None;
         let profile = profile_override
             .or(self.launcher.profile.as_deref())
             .unwrap_or("default");
@@ -134,7 +176,6 @@ impl FileConfig {
             .profiles
             .get(profile)
             .ok_or_else(|| SettingsError::UnknownProfile(profile.to_owned()))?;
-        self.no_worktree = true;
         Ok(())
     }
 }
@@ -159,7 +200,7 @@ impl From<RuntimeFileKind> for RuntimeKind {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RawLauncherFileConfig")]
 pub struct LauncherFileConfig {
-    pub name: Option<String>,
+    pub worktree: Option<String>,
     pub profile: Option<String>,
     pub profiles: BTreeMap<String, ProfileFileConfig>,
     pub verbose: Option<bool>,
@@ -170,6 +211,8 @@ pub struct LauncherFileConfig {
 pub struct ProfileFileConfig {
     pub command: Option<String>,
     pub herdr_agent: Option<String>,
+    pub harness_adapter: Option<HarnessAdapterKind>,
+    pub rpc: Option<bool>,
     pub project_environment: Option<bool>,
     pub network: Option<NetworkFileMode>,
     pub port_forwards: Vec<PortForward>,
@@ -190,7 +233,7 @@ pub struct ProfileFileConfig {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLauncherFileConfig {
-    name: Option<String>,
+    worktree: Option<String>,
     profile: Option<String>,
     base: Option<RawProfileFileConfig>,
     #[serde(default)]
@@ -210,7 +253,7 @@ impl TryFrom<RawLauncherFileConfig> for LauncherFileConfig {
             .map(|(name, profile)| Ok((name, profile.inherit(&base)?)))
             .collect::<Result<_, SettingsError>>()?;
         Ok(Self {
-            name: raw.name,
+            worktree: raw.worktree,
             profile: raw.profile,
             profiles,
             verbose: raw.verbose,
@@ -224,6 +267,8 @@ impl TryFrom<RawLauncherFileConfig> for LauncherFileConfig {
 struct RawProfileFileConfig {
     command: Option<String>,
     herdr_agent: Option<String>,
+    harness_adapter: Option<HarnessAdapterKind>,
+    rpc: Option<bool>,
     project_environment: Option<bool>,
     network: Option<NetworkFileMode>,
     port_forwards: Option<Vec<PortForward>>,
@@ -244,6 +289,8 @@ impl From<RawProfileFileConfig> for ProfileFileConfig {
         Self {
             command: raw.command,
             herdr_agent: raw.herdr_agent,
+            harness_adapter: raw.harness_adapter,
+            rpc: raw.rpc,
             project_environment: raw.project_environment,
             network: raw.network,
             port_forwards: raw.port_forwards.unwrap_or_default(),
@@ -300,6 +347,8 @@ impl RawProfileFileConfig {
         Ok(ProfileFileConfig {
             command: self.command.or_else(|| base.command.clone()),
             herdr_agent: self.herdr_agent.or_else(|| base.herdr_agent.clone()),
+            harness_adapter: self.harness_adapter.or(base.harness_adapter),
+            rpc: self.rpc.or(base.rpc),
             project_environment: self.project_environment.or(base.project_environment),
             network: self.network.or(base.network),
             port_forwards: merge_keyed_entries(
@@ -364,7 +413,8 @@ fn validate_port_forward_policy(
     Ok(())
 }
 
-fn fingerprint_port_forwards(policy: &mut PolicyFingerprint, forwards: &[PortForward]) {
+fn fingerprint_runtime_options(policy: &mut PolicyFingerprint, runtime: &EffectiveRuntimeConfig) {
+    let forwards = &runtime.port_forwards;
     // Preserve fingerprints produced before publishing existed when no ports are exposed.
     if !forwards.is_empty() {
         policy.bytes(b"port_forwards");
@@ -373,6 +423,11 @@ fn fingerprint_port_forwards(policy: &mut PolicyFingerprint, forwards: &[PortFor
             policy.number(u64::from(forward.room_port));
             policy.number(u64::from(forward.host_port));
         }
+    }
+    // Preserve pre-RPC fingerprints for ordinary launches.
+    if runtime.rpc {
+        policy.bytes(b"rpc");
+        policy.number(1);
     }
 }
 
@@ -741,6 +796,7 @@ pub struct EffectiveLauncherConfig {
     pub name: Option<WorkspaceName>,
     pub profile: String,
     pub agent_label: String,
+    pub harness_adapter: HarnessAdapterKind,
     pub command: ForegroundCommand,
     pub runtime: EffectiveRuntimeConfig,
     pub project_environment: bool,
@@ -757,6 +813,7 @@ pub struct EffectiveLauncherConfig {
 pub struct EffectiveRuntimeConfig {
     pub kind: RuntimeKind,
     pub network: NetworkMode,
+    pub rpc: bool,
     pub port_forwards: Vec<PortForward>,
     inherited_bind_mount_count: usize,
     pub bind_mounts: Vec<BindMountFileConfig>,
@@ -778,6 +835,8 @@ pub struct ResolvedLauncherConfig {
     pub name: Option<WorkspaceName>,
     pub profile: String,
     pub agent_label: String,
+    pub harness_adapter: HarnessAdapterKind,
+    pub rpc: bool,
     pub command: ForegroundCommand,
     pub runtime: RuntimePolicy,
     pub project_environment: bool,
@@ -802,7 +861,7 @@ impl EffectiveLauncherConfig {
     ) -> Result<Self, SettingsError> {
         let socket = socket_override.or_else(|| file.socket.clone());
         let name = name_override
-            .or_else(|| file.launcher.name.clone())
+            .or_else(|| file.launcher.worktree.clone())
             .map(validate_workspace_name)
             .transpose()?;
         let profile = profile_override
@@ -825,7 +884,7 @@ impl EffectiveLauncherConfig {
         let kind = file.runtime.unwrap_or_default().into();
         let network = resolve_network(kind, profile_config.network)?;
         validate_port_forward_policy(&profile_config.port_forwards, kind, network)?;
-        let no_worktree = file.no_worktree && kind == RuntimeKind::Bubblewrap;
+        let no_worktree = name.is_none() && kind == RuntimeKind::Bubblewrap;
         validate_launch_declarations(profile_config, no_worktree)?;
         if kind == RuntimeKind::Bubblewrap
             && !no_worktree
@@ -859,10 +918,12 @@ impl EffectiveLauncherConfig {
             name,
             profile,
             agent_label,
+            harness_adapter: profile_config.harness_adapter.unwrap_or_default(),
             command,
             runtime: EffectiveRuntimeConfig {
                 kind,
                 network,
+                rpc: profile_config.rpc.unwrap_or(false),
                 port_forwards: {
                     let mut forwards = profile_config.port_forwards.clone();
                     forwards.sort_unstable_by_key(|forward| forward.room_port);
@@ -978,7 +1039,9 @@ impl EffectiveLauncherConfig {
         policy.optional_number(self.limits.cpu_count.map(u64::from));
         policy.bytes(b"agent_label");
         policy.bytes(self.agent_label.as_bytes());
-        fingerprint_port_forwards(&mut policy, &self.runtime.port_forwards);
+        policy.bytes(b"harness_adapter");
+        policy.bytes(self.harness_adapter.as_str().as_bytes());
+        fingerprint_runtime_options(&mut policy, &self.runtime);
 
         let mut fingerprint = String::with_capacity(67);
         fingerprint.push_str("v1:");
@@ -1161,6 +1224,8 @@ impl EffectiveLauncherConfig {
             name: self.name,
             profile: self.profile,
             agent_label: self.agent_label,
+            harness_adapter: self.harness_adapter,
+            rpc: self.runtime.rpc,
             command: self.command,
             runtime,
             project_environment: self.project_environment,
@@ -1425,7 +1490,7 @@ fn resolve_socket(
     }
 }
 
-fn parse_command(command: &str) -> Result<ForegroundCommand, SettingsError> {
+pub(crate) fn parse_command(command: &str) -> Result<ForegroundCommand, SettingsError> {
     let mut words =
         shell_words::split(command).map_err(|source| SettingsError::InvalidCommand { source })?;
     if words.is_empty() {
@@ -2009,7 +2074,7 @@ fn normalize_declarative_destination(destination: PathBuf) -> Result<PathBuf, Se
             }
         }
     }
-    if ["/", "/usr", "/etc", "/proc", "/dev", "/run", "/tmp"]
+    if ["/", "/proc", "/dev", "/run", "/tmp"]
         .iter()
         .any(|root| normalized == Path::new(root) || normalized.starts_with(root) && *root != "/")
     {
@@ -2491,6 +2556,8 @@ mod tests {
         ProfileFileConfig {
             command: command.map(str::to_owned),
             herdr_agent: None,
+            harness_adapter: None,
+            rpc: None,
             project_environment: None,
             network: Some(NetworkFileMode::Host),
             port_forwards: Vec::new(),
@@ -2506,6 +2573,125 @@ mod tests {
             cpu_cores: None,
             cpu_count: None,
         }
+    }
+
+    #[test]
+    fn rpc_defaults_inherits_and_strictly_overrides_base() {
+        let file: FileConfig = toml::from_str(
+            "socket='/unused.sock'\n[launcher.base]\ncommand='/bin/true'\nrpc=true\n\
+             [launcher.profiles.default]\n[launcher.profiles.disabled]\nrpc=false\n",
+        )
+        .unwrap();
+        let inherited =
+            EffectiveLauncherConfig::merge(None, None, None, None, None, false, &file).unwrap();
+        assert!(inherited.runtime.rpc);
+        assert!(inherited.resolve(Path::new("/"), None).unwrap().rpc);
+        let disabled = EffectiveLauncherConfig::merge(
+            None,
+            None,
+            Some("disabled".to_owned()),
+            None,
+            None,
+            false,
+            &file,
+        )
+        .unwrap();
+        assert!(!disabled.runtime.rpc);
+        assert!(!disabled.resolve(Path::new("/"), None).unwrap().rpc);
+
+        let mut default: FileConfig = toml::from_str(
+            "socket='/unused.sock'\n[launcher.profiles.default]\ncommand='/bin/true'\n",
+        )
+        .unwrap();
+        let effective =
+            EffectiveLauncherConfig::merge(None, None, None, None, None, false, &default).unwrap();
+        assert!(!effective.runtime.rpc);
+        let original = effective.fingerprint().unwrap();
+        default.override_rpc(None, Some(false)).unwrap();
+        assert_eq!(fingerprint_of(&default), original);
+        default.override_rpc(None, Some(true)).unwrap();
+        assert_ne!(fingerprint_of(&default), original);
+
+        for value in ["'true'", "1", "[]"] {
+            assert!(
+                toml::from_str::<FileConfig>(&format!(
+                    "[launcher.profiles.default]\ncommand='/bin/true'\nrpc={value}\n"
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_override_selects_only_requested_profile() {
+        let mut file: FileConfig = toml::from_str(
+            "[launcher]\nprofile='selected'\n[launcher.base]\ncommand='/bin/true'\nrpc=true\n\
+             [launcher.profiles.selected]\n[launcher.profiles.other]\n",
+        )
+        .unwrap();
+        file.override_rpc(None, Some(false)).unwrap();
+        assert_eq!(file.launcher.profiles["selected"].rpc, Some(false));
+        assert_eq!(file.launcher.profiles["other"].rpc, Some(true));
+        file.override_rpc(Some("other"), Some(false)).unwrap();
+        assert_eq!(file.launcher.profiles["other"].rpc, Some(false));
+        file.override_rpc(Some("missing"), None).unwrap();
+        assert!(matches!(
+            file.override_rpc(Some("missing"), Some(true)),
+            Err(SettingsError::UnknownProfile(name)) if name == "missing"
+        ));
+        assert!(file.override_rpc(Some("../invalid"), Some(true)).is_err());
+    }
+
+    #[test]
+    fn harness_adapter_precedence_is_independent_of_command_and_label() {
+        let mut file: FileConfig = toml::from_str(
+            "[launcher.base]\ncommand='/usr/bin/editor'\nherdr_agent='editor'\nharness_adapter='pi'\n\
+             [launcher.profiles.default]\n[launcher.profiles.custom]\nharness_adapter='none'\n",
+        ).unwrap();
+        let effective = |file: &FileConfig, profile: &str| {
+            EffectiveLauncherConfig::merge(
+                None,
+                None,
+                Some(profile.to_owned()),
+                None,
+                None,
+                false,
+                file,
+            )
+            .unwrap()
+        };
+        let inherited = effective(&file, "default");
+        assert_eq!(
+            runroom::harness::select(inherited.harness_adapter, &inherited.command).name(),
+            "pi"
+        );
+        let custom = effective(&file, "custom");
+        assert_eq!(
+            runroom::harness::select(custom.harness_adapter, &custom.command).name(),
+            "generic"
+        );
+        file.override_harness_adapter(Some("default"), Some(HarnessAdapterKind::Omp))
+            .unwrap();
+        let overridden = effective(&file, "default");
+        assert_eq!(
+            runroom::harness::select(overridden.harness_adapter, &overridden.command).name(),
+            "omp"
+        );
+        assert_eq!(overridden.agent_label, "editor");
+        assert_ne!(
+            inherited.fingerprint().unwrap(),
+            overridden.fingerprint().unwrap()
+        );
+        assert_eq!(
+            effective(&file, "custom").fingerprint().unwrap(),
+            custom.fingerprint().unwrap()
+        );
+        assert!(
+            toml::from_str::<FileConfig>(
+                "[launcher.profiles.default]\ncommand='editor'\nharness_adapter='unknown'\n"
+            )
+            .is_err()
+        );
     }
 
     fn publishing_file(base: &str, child: &str) -> FileConfig {
@@ -3088,7 +3274,7 @@ command = "/bin/true"
             "bind_mounts = [{ source = 'relative', access = 'ro' }]",
             "bind_mounts = [{ source = '@workspace', access = 'ro' }]",
             "bind_mounts = [{ executable = '/bin/sh', access = 'ro' }]",
-            "bind_mounts = [{ source = '/valid', destination = '/etc/tool', access = 'ro' }]",
+            "bind_mounts = [{ source = '/valid', destination = '/proc/tool', access = 'ro' }]",
             "devices = [{ path = '/outside' }]",
             "devices = [{ class = '../unsafe' }]",
         ] {
@@ -3201,6 +3387,8 @@ command = "/bin/true"
             r#"
 runtime = "bubblewrap"
 socket = "/unused.sock"
+[launcher]
+worktree = "test"
 [launcher.profiles.default]
 command = "sh"
 bind_mounts = [{ source = "@workspace", destination = "/workspace", access = "rw" }]
@@ -3340,7 +3528,7 @@ bind_mounts = [{ source = "@workspace", destination = "/workspace", access = "rw
                 Some(SettingsError::InvalidWorkspaceDirectory(_))
             ));
         }
-        for protected in ["usr", "etc", "proc", "dev", "run", "tmp"] {
+        for protected in ["proc", "dev", "run", "tmp"] {
             let error = effective
                 .clone()
                 .resolve(Path::new("/generated/worktree"), Some(protected))
@@ -3590,11 +3778,15 @@ cpu_quota_basis_points = 10000
         );
         let mutations: &[PolicyMutation] = &[
             ("network", |p| p.network = Some(NetworkFileMode::None)),
+            ("rpc", |p| p.rpc = Some(true)),
             ("project environment", |p| {
                 p.project_environment = Some(true);
             }),
             ("identity", |p| p.identity = None),
             ("agent label", |p| p.herdr_agent = Some("different".into())),
+            ("harness adapter", |p| {
+                p.harness_adapter = Some(HarnessAdapterKind::None);
+            }),
             ("mirrored name", |p| {
                 p.environment.push("RUNROOM_ANOTHER_NAME".into());
             }),
@@ -3655,7 +3847,7 @@ cpu_quota_basis_points = 10000
         let original = fingerprint_of(&file);
         let mut replay = file.clone();
         replay.socket = Some("~/other-control.sock".into());
-        replay.launcher.name = Some("different-workspace".into());
+        replay.launcher.worktree = Some("different-workspace".into());
         replay.launcher.verbose = Some(true);
         replay.launcher.profiles.get_mut("default").unwrap().command =
             Some("omp --resume 'opaque session reference'".into());
@@ -3663,7 +3855,7 @@ cpu_quota_basis_points = 10000
         let declared = replay.launcher.profiles["default"].clone();
         replay.override_launch_mode(None, true).unwrap();
         assert_eq!(replay.launcher.profiles["default"], declared);
-        assert_eq!(replay.launcher.name, None);
+        assert_eq!(replay.launcher.worktree, None);
         let effective = EffectiveLauncherConfig::merge(
             None,
             None,
@@ -3814,7 +4006,7 @@ bind_mounts = [
     }
 
     #[test]
-    fn no_worktree_supplies_missing_workspace_only_at_resolution() {
+    fn default_exact_directory_supplies_missing_workspace_only_at_resolution() {
         for (mount, destination) in [
             ("", "/workspace"),
             (
@@ -3826,7 +4018,7 @@ bind_mounts = [
                 "/src",
             ),
         ] {
-            let mut file: FileConfig = toml::from_str(&format!(
+            let file: FileConfig = toml::from_str(&format!(
                 r#"
 runtime = "bubblewrap"
 [launcher.profiles.default]
@@ -3836,7 +4028,6 @@ identity = "herdr"
 "#
             ))
             .unwrap();
-            file.override_launch_mode(None, true).unwrap();
             let declared = file.launcher.profiles["default"].clone();
             let effective =
                 EffectiveLauncherConfig::merge(None, None, None, None, None, false, &file).unwrap();
@@ -4310,7 +4501,7 @@ bind_mounts = [{ source = "~/absent", destination = "~/granted", access = "ro", 
             Some(SettingsError::DuplicateBindDestination(path)) if path == Path::new("/docs")));
         for specification in [
             "dev@/workspace:ro",
-            "dev@/etc/tool:rw",
+            "dev@/proc/tool:rw",
             "dev@relative:ro",
             "dev@/docs/../other:ro",
             "dev@/docs:invalid",
@@ -4396,6 +4587,91 @@ bind_mounts = [{ source = "~/absent", destination = "~/granted", access = "ro", 
             executable_on_path("tool", &path).unwrap(),
             Some(first.join("tool"))
         );
+    }
+
+    #[test]
+    fn system_installation_and_configuration_destinations_are_explicit_grants() {
+        for destination in ["/usr", "/usr/bin/tool", "/etc", "/etc/tool.conf"] {
+            assert_eq!(
+                normalize_destination(PathBuf::from(destination)).unwrap(),
+                Path::new(destination)
+            );
+            let effective =
+                EffectiveLauncherConfig::merge(None, None, None, None, None, false, &mount_file())
+                    .unwrap();
+            assert!(
+                effective
+                    .with_launch_mounts(vec![], vec![format!("dev@{destination}:ro")])
+                    .is_ok(),
+                "{destination}"
+            );
+        }
+        for destination in [
+            "/",
+            "/proc",
+            "/proc/tool",
+            "/dev",
+            "/dev/tool",
+            "/run",
+            "/run/tool",
+            "/tmp",
+            "/tmp/tool",
+        ] {
+            assert!(
+                matches!(
+                    normalize_destination(PathBuf::from(destination)),
+                    Err(SettingsError::ProtectedBindDestination(_))
+                ),
+                "{destination}"
+            );
+        }
+        for destination in ["/usr/../etc", "/etc/tool/../secret", "usr/tool"] {
+            assert!(
+                matches!(
+                    normalize_destination(PathBuf::from(destination)),
+                    Err(SettingsError::InvalidBindDestination(_))
+                ),
+                "{destination}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_system_grants_inherit_clear_and_override_by_destination() {
+        let file: FileConfig = toml::from_str(
+            "[launcher.base]\n\
+             bind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }]\n\
+             [launcher.profiles.inherited]\n\
+             [launcher.profiles.cleared]\nbind_mounts = []\n\
+             [launcher.profiles.overridden]\n\
+             bind_mounts = [{ source = '/custom/config', destination = '/etc', access = 'rw' }]\n"
+        ).unwrap();
+        let inherited = &file.launcher.profiles["inherited"].bind_mounts;
+        assert_eq!(inherited.len(), 2);
+        assert_eq!(
+            inherited[0].source,
+            BindMountFileSource::Path("/usr".to_owned())
+        );
+        assert_eq!(
+            inherited[1].source,
+            BindMountFileSource::Path("/etc".to_owned())
+        );
+        assert_eq!(
+            file.launcher.profiles["cleared"].bind_mounts,
+            [] as [BindMountFileConfig; 0]
+        );
+        let overridden = &file.launcher.profiles["overridden"].bind_mounts;
+        assert_eq!(overridden.len(), 2);
+        assert_eq!(overridden[0], inherited[0]);
+        assert_eq!(
+            overridden[1].source,
+            BindMountFileSource::Path("/custom/config".to_owned())
+        );
+        assert_eq!(
+            overridden[1].destination.as_deref(),
+            Some(Path::new("/etc"))
+        );
+        assert_eq!(overridden[1].access, BindAccessFileMode::Rw);
     }
 
     #[test]
@@ -4735,7 +5011,7 @@ bind_mounts = [{ source = "~/absent", destination = "~/granted", access = "ro", 
             runtime: Some(RuntimeFileKind::Native),
             socket: Some(PathBuf::from("/file.sock")),
             launcher: LauncherFileConfig {
-                name: Some("file".to_owned()),
+                worktree: Some("file".to_owned()),
                 profile: Some("pi".to_owned()),
                 profiles: BTreeMap::from([(
                     "pi".to_owned(),
@@ -4750,7 +5026,6 @@ bind_mounts = [{ source = "~/absent", destination = "~/granted", access = "ro", 
                 resource_ceiling: ResourceCeilingFileConfig::default(),
                 verbose: Some(true),
             },
-            no_worktree: false,
         }
     }
     fn daemon_file_config() -> FileConfig {
@@ -4767,7 +5042,7 @@ runtime = "bubblewrap"
 socket = "/tmp/runroom.sock"
 
 [launcher]
-name = "docs"
+worktree = "docs"
 profile = "review"
 verbose = true
 
@@ -4791,7 +5066,7 @@ verbose = false
 
         assert_eq!(parsed.runtime, Some(RuntimeFileKind::Bubblewrap));
         assert_eq!(parsed.socket, Some(PathBuf::from("/tmp/runroom.sock")));
-        assert_eq!(parsed.launcher.name.as_deref(), Some("docs"));
+        assert_eq!(parsed.launcher.worktree.as_deref(), Some("docs"));
         assert_eq!(parsed.launcher.profile.as_deref(), Some("review"));
         let profile = &parsed.launcher.profiles["review"];
         assert_eq!(profile.identity, Some(IdentityFileKind::Herdr));
@@ -4830,6 +5105,7 @@ verbose = false
             "backend = 'git'\n",
             "runtime = 'container'\n",
             "[launcher]\nbackend = 'git'\n",
+            "[launcher]\nname = 'docs'\n",
             "[launcher.profiles.pi]\ncommand = 'pi'\nnetwork = 'internet'\n",
             "[launcher.profiles.pi]\ncommand = 'pi'\nbind_mounts = [{ source = '/x', access = 'write' }]\n",
             "[daemon]\nname = 'docs'\n",
@@ -4858,6 +5134,83 @@ verbose = false
                 Err(SettingsError::PrivateNetworkRequiresBubblewrap),
             ));
         }
+    }
+
+    #[test]
+    fn worktree_selection_uses_cli_then_config_and_defaults_to_exact_directory() {
+        for (configured, cli, expected) in [
+            (None, None, None),
+            (Some("configured"), None, Some("configured")),
+            (None, Some("cli"), Some("cli")),
+            (Some("configured"), Some("cli"), Some("cli")),
+        ] {
+            let mut file = mount_file();
+            file.launcher.worktree = configured.map(str::to_owned);
+            let effective = EffectiveLauncherConfig::merge(
+                None,
+                cli.map(str::to_owned),
+                None,
+                None,
+                None,
+                false,
+                &file,
+            )
+            .unwrap();
+            assert_eq!(
+                effective.name,
+                expected.map(|name| WorkspaceName(name.to_owned()))
+            );
+            assert_eq!(effective.no_worktree, expected.is_none());
+            file.launcher
+                .profiles
+                .get_mut("default")
+                .unwrap()
+                .bind_mounts
+                .clear();
+            let without_mount = EffectiveLauncherConfig::merge(
+                None,
+                cli.map(str::to_owned),
+                None,
+                None,
+                None,
+                false,
+                &file,
+            );
+            if expected.is_some() {
+                assert!(matches!(
+                    without_mount,
+                    Err(SettingsError::MissingWorkspaceMount)
+                ));
+            } else {
+                assert!(without_mount.unwrap().no_worktree);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_directory_override_clears_configured_worktree_but_cli_still_wins() {
+        let mut file = mount_file();
+        file.launcher.worktree = Some("configured".to_owned());
+        file.override_launch_mode(None, false).unwrap();
+        assert_eq!(file.launcher.worktree.as_deref(), Some("configured"));
+        file.override_launch_mode(None, true).unwrap();
+        assert_eq!(file.launcher.worktree, None);
+        let directory =
+            EffectiveLauncherConfig::merge(None, None, None, None, None, false, &file).unwrap();
+        assert!(directory.name.is_none());
+        assert!(directory.no_worktree);
+        let named = EffectiveLauncherConfig::merge(
+            None,
+            Some("cli".to_owned()),
+            None,
+            None,
+            None,
+            false,
+            &file,
+        )
+        .unwrap();
+        assert_eq!(named.name, Some(WorkspaceName("cli".to_owned())));
+        assert!(!named.no_worktree);
     }
 
     #[test]
@@ -4911,6 +5264,8 @@ verbose = false
             set_environment: BTreeMap::new(),
             command: Some("/bin/true".to_owned()),
             herdr_agent: None,
+            harness_adapter: None,
+            rpc: None,
             project_environment: None,
             network: Some(NetworkFileMode::None),
             port_forwards: Vec::new(),
@@ -5125,6 +5480,8 @@ verbose = false
                 environment: Vec::new(),
                 command: Some("pi".to_owned()),
                 herdr_agent: None,
+                harness_adapter: None,
+                rpc: None,
                 project_environment: None,
                 network: None,
                 port_forwards: Vec::new(),
@@ -5147,6 +5504,8 @@ verbose = false
                 environment: Vec::new(),
                 command: Some("pi".to_owned()),
                 herdr_agent: None,
+                harness_adapter: None,
+                rpc: None,
                 project_environment: None,
                 network: None,
                 port_forwards: Vec::new(),
@@ -5167,7 +5526,7 @@ verbose = false
             RuntimeKind::Native,
         )
         .expect_err("reject relative source");
-        let protected_destination = normalize_destination(PathBuf::from("/etc/credentials"))
+        let protected_destination = normalize_destination(PathBuf::from("/run/credentials"))
             .expect_err("reject protected destination");
         let nul_destination = normalize_destination(PathBuf::from(OsString::from_vec(
             b"/home/user/\0secret".to_vec(),

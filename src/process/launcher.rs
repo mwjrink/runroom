@@ -6,7 +6,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,6 +17,7 @@ use tracing::debug;
 
 use crate::backend::{BubblewrapRuntimeBackend, NativeRuntimeBackend, RuntimeBackend};
 use crate::environment::{PROJECT_ENV_KEYS, ProjectEnvironment};
+use crate::harness::{HarnessAdapterKind, select};
 use crate::model::{
     BindAccess, BindMountSource, EnvironmentVariable, ForegroundCommand, HerdrContext,
     LaunchHandoff, LaunchRequest, LaunchSpec, LauncherContinuation, NetworkMode,
@@ -37,6 +37,7 @@ pub struct LauncherConfig {
     profile: String,
     agent_label: String,
     command: ForegroundCommand,
+    harness_adapter: HarnessAdapterKind,
     runtime: RuntimePolicy,
     herdr_identity: bool,
     no_multiplex: bool,
@@ -46,6 +47,14 @@ pub struct LauncherConfig {
     resume_token: Option<String>,
     continuation_token: Option<String>,
     replay_arguments: Vec<String>,
+    rpc_mode: RpcMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RpcMode {
+    Disabled,
+    Launch,
+    Worker,
 }
 
 impl LauncherConfig {
@@ -59,23 +68,45 @@ impl LauncherConfig {
     ) -> Self {
         Self {
             socket_path: socket_path.into(),
-            workspace_selection: WorkspaceSelection::Primary,
+            workspace_selection: WorkspaceSelection::Here,
             profile,
             agent_label,
             command,
+            harness_adapter: HarnessAdapterKind::Auto,
             runtime,
             herdr_identity: false,
-            no_multiplex: false,
+            no_multiplex: true,
             limits: ResourceLimits::default(),
             project_environment: false,
             environment_allowlist: Vec::new(),
             resume_token: None,
             continuation_token: None,
             replay_arguments: Vec::new(),
+            rpc_mode: RpcMode::Disabled,
         }
     }
 
-    /// Select a default named workspace instead of the project's primary workspace.
+    /// Select harness integration independently of the profile and Herdr label.
+    #[must_use]
+    pub const fn harness_adapter(mut self, adapter: HarnessAdapterKind) -> Self {
+        self.harness_adapter = adapter;
+        self
+    }
+
+    /// Enable daemon-owned RPC execution; worker is reserved for daemon children.
+    #[must_use]
+    pub const fn rpc(mut self, enabled: bool, worker: bool) -> Self {
+        self.rpc_mode = if !enabled {
+            RpcMode::Disabled
+        } else if worker {
+            RpcMode::Worker
+        } else {
+            RpcMode::Launch
+        };
+        self
+    }
+
+    /// Select a named managed worktree instead of the exact current directory.
     #[must_use]
     pub fn workspace_name(mut self, workspace_name: WorkspaceName) -> Self {
         self.workspace_selection = WorkspaceSelection::Named(workspace_name);
@@ -89,21 +120,10 @@ impl LauncherConfig {
         self
     }
 
-    /// Select the exact current directory, or return directory selection to primary.
+    /// Route through Herdr instead of executing in the current terminal.
     #[must_use]
-    pub fn no_worktree(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.workspace_selection = WorkspaceSelection::Here;
-        } else if matches!(self.workspace_selection, WorkspaceSelection::Here) {
-            self.workspace_selection = WorkspaceSelection::Primary;
-        }
-        self
-    }
-
-    /// Execute in this terminal without routing, retaining any host Herdr identity.
-    #[must_use]
-    pub const fn here(mut self, enabled: bool) -> Self {
-        self.no_multiplex = enabled;
+    pub const fn new_tab(mut self, enabled: bool) -> Self {
+        self.no_multiplex = !enabled;
         self
     }
     /// Apply validated resource limits to the daemon-owned process scope.
@@ -142,11 +162,38 @@ impl LauncherConfig {
     }
 }
 
+fn register_rpc_worker(prepared_launch: &PreparedLaunch, launch: &LaunchSpec) -> io::Result<()> {
+    let id = env::var("RUNROOM_RPC_SESSION_ID").map_err(io::Error::other)?;
+    let socket = env::var_os("RUNROOM_RPC_CONTROL_SOCKET")
+        .ok_or_else(|| io::Error::other("RPC worker has no owner socket"))?;
+    let sandbox_directory = if launch.runtime.kind == RuntimeKind::Bubblewrap {
+        launch
+            .runtime
+            .bind_mounts
+            .iter()
+            .find(|mount| matches!(mount.source, BindMountSource::Workspace))
+            .map(|mount| mount.destination.clone())
+            .ok_or_else(|| io::Error::other("RPC room has no workspace binding"))?
+    } else {
+        launch.workspace.path.clone()
+    };
+    super::HostClient::new(PathBuf::from(socket)).rpc(crate::protocol::RpcRequest::Register {
+        id,
+        instance_id: prepared_launch.instance_id.0.clone(),
+        current_directory: launch.workspace.path.clone(),
+        sandbox_directory,
+    })?;
+    Ok(())
+}
+
 fn replay_mount_arguments(arguments: &[String]) -> Vec<String> {
     let mut arguments = arguments.iter();
     let mut mounts = Vec::new();
     while let Some(flag) = arguments.next() {
-        if matches!(flag.as_str(), "--here" | "--no-worktree" | "--verbose") {
+        if matches!(
+            flag.as_str(),
+            "--new-tab" | "--verbose" | "--rpc" | "--no-rpc"
+        ) {
             continue;
         }
         let Some(value) = arguments.next() else {
@@ -157,6 +204,33 @@ fn replay_mount_arguments(arguments: &[String]) -> Vec<String> {
         }
     }
     mounts
+}
+
+fn rpc_worker_arguments(
+    replay_arguments: &[String],
+    workspace: &WorkspaceSelection,
+) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut replay = replay_arguments.iter();
+    while let Some(option) = replay.next() {
+        if option == "--new-tab" {
+            continue;
+        }
+        if option == "--worktree" {
+            replay.next();
+            continue;
+        }
+        arguments.push(option.clone());
+        if !matches!(option.as_str(), "--verbose" | "--rpc" | "--no-rpc")
+            && let Some(value) = replay.next()
+        {
+            arguments.push(value.clone());
+        }
+    }
+    if let WorkspaceSelection::Named(name) = workspace {
+        arguments.extend(["--worktree".to_owned(), name.0.clone()]);
+    }
+    arguments
 }
 
 /// Foreground launcher state.
@@ -176,6 +250,10 @@ impl Launcher {
 
     #[tracing::instrument(level = "debug", skip_all, name = "run_launcher")]
     pub(super) fn run(mut self) -> io::Result<()> {
+        if self.config.rpc_mode == RpcMode::Launch {
+            return self.start_rpc();
+        }
+        self.prepare_rpc_worker()?;
         if self.config.no_multiplex
             && (self.config.resume_token.is_some() || self.config.continuation_token.is_some())
         {
@@ -189,10 +267,9 @@ impl Launcher {
         }
         let selection = std::mem::replace(
             &mut self.config.workspace_selection,
-            WorkspaceSelection::Primary,
+            WorkspaceSelection::Here,
         );
-        let here = matches!(selection, WorkspaceSelection::Here);
-        if !self.config.no_multiplex && here {
+        if !self.config.no_multiplex {
             self.config.herdr_identity = self.config.continuation_token.is_some();
         }
         let current_directory = env::current_dir()?;
@@ -215,7 +292,7 @@ impl Launcher {
         );
         let herdr = self.herdr_context()?;
         self.config.herdr_identity = herdr.is_some();
-        let continuation = (!self.config.no_multiplex && (here || self.config.herdr_identity))
+        let continuation = (!self.config.no_multiplex)
             .then(|| self.build_handoff())
             .transpose()?;
         debug!("building launch preparation request");
@@ -272,8 +349,29 @@ impl Launcher {
         }
     }
 
+    fn prepare_rpc_worker(&mut self) -> io::Result<()> {
+        if self.config.rpc_mode != RpcMode::Worker {
+            return Ok(());
+        }
+        if env::var_os("RUNROOM_RPC_SESSION_ID").is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "RPC worker requires daemon launch ownership",
+            ));
+        }
+        let parent = nix::unistd::getppid();
+        nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGTERM)?;
+        if nix::unistd::getppid() != parent || parent.as_raw() <= 1 {
+            return Err(io::Error::other("RPC owner exited during worker startup"));
+        }
+        self.config.no_multiplex = true;
+        Ok(())
+    }
+
     fn herdr_context(&self) -> io::Result<Option<HerdrContext>> {
-        if self.config.no_multiplex {
+        if self.config.rpc_mode == RpcMode::Worker {
+            Ok(None)
+        } else if self.config.no_multiplex {
             current_terminal_herdr_context()
         } else if self.config.herdr_identity {
             Ok(Some(HerdrContext {
@@ -283,6 +381,49 @@ impl Launcher {
             }))
         } else {
             Ok(None)
+        }
+    }
+
+    fn start_rpc(&self) -> io::Result<()> {
+        use crate::protocol::{RpcRequest, RpcResult};
+        if self.config.replay_arguments.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RPC launch requires resolved launcher arguments",
+            ));
+        }
+        let arguments = rpc_worker_arguments(
+            &self.config.replay_arguments,
+            &self.config.workspace_selection,
+        );
+        let adapter = match select(self.config.harness_adapter, &self.config.command).name() {
+            "pi" => HarnessAdapterKind::Pi,
+            "omp" => HarnessAdapterKind::Omp,
+            _ => HarnessAdapterKind::None,
+        };
+        let environment = env::vars_os()
+            .map(|(key, value)| {
+                Ok((
+                    key.into_string()
+                        .map_err(|_| io::Error::other("RPC environment names must be UTF-8"))?,
+                    value
+                        .into_string()
+                        .map_err(|_| io::Error::other("RPC environment values must be UTF-8"))?,
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        match super::HostClient::new(&self.config.socket_path).rpc(RpcRequest::Start {
+            arguments,
+            environment,
+            current_directory: env::current_dir()?,
+            profile: self.config.profile.clone(),
+            adapter,
+        })? {
+            RpcResult::Session { session } => {
+                println!("{}", session.id);
+                Ok(())
+            }
+            RpcResult::Sessions { .. } => Err(io::Error::other("unexpected RPC start response")),
         }
     }
 
@@ -328,7 +469,17 @@ impl Launcher {
             pane_id: Some(required_herdr_value("HERDR_PANE_ID")?),
             session_name: herdr_session_name()?,
         };
-        let mut stream = connect_control(&self.config.socket_path)?;
+        let mut stream = connect_control(&self.config.socket_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot resume one-time Herdr handoff: cannot connect to Runroom daemon at {}: {error}. \
+                     This --resume token is not a durable session restore; if its daemon has stopped, \
+                     launch the original command again. Durable Herdr restores use --restore-args",
+                    self.config.socket_path.display()
+                ),
+            )
+        })?;
         let request = ControlRequest {
             request_id: 1,
             operation: ControlOperation::ResumeLaunch {
@@ -410,13 +561,15 @@ impl Launcher {
                 matches!(mount.source, BindMountSource::Workspace).then_some(mount.access)
             })
             .unwrap_or(BindAccess::ReadOnly);
-        let reporting = herdr.filter(|_| runtime.kind == RuntimeKind::Bubblewrap);
-        let activity_socket = reporting
-            .map(|_| projected_activity_socket(&self.config.socket_path, &runtime))
-            .transpose()?
-            .flatten();
-        let descriptor = reporting
-            .map(|herdr| {
+        let bubblewrap = runtime.kind == RuntimeKind::Bubblewrap;
+        let adapter = select(self.config.harness_adapter, &self.config.command);
+        let activity_socket = if bubblewrap {
+            projected_activity_socket(&self.config.socket_path, &runtime)?
+        } else {
+            None
+        };
+        let descriptor = bubblewrap
+            .then(|| {
                 create_launch_descriptor(
                     prepared_launch,
                     &self.config,
@@ -425,14 +578,19 @@ impl Launcher {
                 )
             })
             .transpose()?;
-        let companion = reporting
-            .map(|_| create_agent_companion(&runtime, &self.config.command))
-            .transpose()?;
+        let companion = bubblewrap
+            .then(|| create_agent_companion(&runtime, adapter))
+            .transpose()?
+            .flatten();
         let runtime_kind = self.config.runtime.kind;
         let launch = LaunchSpec {
             workspace: workspace.clone(),
             runtime,
-            command: self.config.command,
+            command: if self.config.rpc_mode == RpcMode::Worker {
+                adapter.rpc_command(self.config.command)?
+            } else {
+                self.config.command
+            },
             support_mount_access,
         };
         let resolver = (launch.runtime.network == NetworkMode::Private)
@@ -448,6 +606,9 @@ impl Launcher {
             companion.as_ref(),
             resolver.as_ref(),
         )?;
+        if self.config.rpc_mode == RpcMode::Worker {
+            register_rpc_worker(prepared_launch, &launch)?;
+        }
         env::set_current_dir(&prepared.working_directory).map_err(|source| {
             io::Error::new(
                 source.kind(),
@@ -492,14 +653,14 @@ fn continuation_arguments(token: &str, continuation: LauncherContinuation) -> Ve
     } else {
         let mut replay = continuation.replay_arguments.into_iter();
         while let Some(option) = replay.next() {
-            if option == "--here" || option == "--no-worktree" {
+            if option == "--new-tab" {
                 continue;
             }
-            if option == "--herdr-agent" {
+            if option == "--herdr-agent" || option == "--worktree" {
                 replay.next();
                 continue;
             }
-            let takes_value = option != "--verbose";
+            let takes_value = !matches!(option.as_str(), "--verbose" | "--rpc" | "--no-rpc");
             arguments.push(OsString::from(option));
             // Only remove switches in option positions, never a command or grant
             // value which happens to have the same spelling.
@@ -516,12 +677,8 @@ fn continuation_arguments(token: &str, continuation: LauncherContinuation) -> Ve
         OsString::from("--continuation-token"),
         OsString::from(token),
     ]);
-    match continuation.workspace {
-        WorkspaceSelection::Named(name) => {
-            arguments.extend([OsString::from("--name"), OsString::from(name.0)]);
-        }
-        WorkspaceSelection::Here => arguments.push(OsString::from("--no-worktree")),
-        WorkspaceSelection::Primary => {}
+    if let WorkspaceSelection::Named(name) = continuation.workspace {
+        arguments.extend([OsString::from("--worktree"), OsString::from(name.0)]);
     }
     arguments
 }
@@ -557,38 +714,17 @@ fn execute_runtime(launch: &LaunchSpec, prepared: &crate::model::PreparedExec) -
     Err(io::Error::new(error.kind(), message))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CompanionEngine {
-    Pi,
-    Omp,
-}
-
-fn companion_engine(command: &ForegroundCommand) -> CompanionEngine {
-    match command
-        .executable
-        .file_name()
-        .and_then(|name| name.to_str())
-    {
-        Some("pi") => CompanionEngine::Pi,
-        // Other commands retain the OMP activity companion, without session authority.
-        _ => CompanionEngine::Omp,
-    }
-}
-
 fn create_agent_companion(
     runtime: &RuntimePolicy,
-    command: &ForegroundCommand,
-) -> io::Result<(File, PathBuf)> {
-    let engine = companion_engine(command);
-    let destination = extension_destination(runtime, engine)?;
-    let source = match engine {
-        CompanionEngine::Pi => include_str!("../../assets/pi/runroom-agent-state.ts"),
-        CompanionEngine::Omp => include_str!("../../assets/omp/runroom-agent-state.ts"),
+    adapter: &dyn crate::harness::HarnessAdapter,
+) -> io::Result<Option<(File, PathBuf)>> {
+    let Some(spec) = adapter.companion(runtime)? else {
+        return Ok(None);
     };
     let file = sealed_runtime_file("runroom-agent-state.ts", |file| {
-        file.write_all(source.as_bytes())
+        file.write_all(spec.source.as_bytes())
     })?;
-    Ok((file, destination))
+    Ok(Some((file, spec.destination)))
 }
 
 fn prepare_runtime(
@@ -628,6 +764,11 @@ fn prepare_runtime(
                         destination,
                     },
                 ])
+            } else if let Some(descriptor) = descriptor {
+                prepare_bubblewrap(&[RuntimeDataFile {
+                    descriptor: descriptor.as_raw_fd(),
+                    destination: "/runtime/launch.json",
+                }])
             } else {
                 prepare_bubblewrap(&[])
             }
@@ -708,50 +849,6 @@ fn projected_activity_socket(
         .map(|(_, destination, suffix)| destination.join(suffix)))
 }
 
-fn extension_destination(runtime: &RuntimePolicy, engine: CompanionEngine) -> io::Result<PathBuf> {
-    let projected = |name| {
-        runtime
-            .environment
-            .iter()
-            .rev()
-            .find(|variable| variable.name == name)
-            .map(|variable| Path::new(&variable.value))
-    };
-    let agent_directory = if let Some(directory) = projected("PI_CODING_AGENT_DIR") {
-        directory.to_owned()
-    } else {
-        let home = projected("HOME")
-            .or(runtime.home.as_deref())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "agent companion requires a runtime HOME",
-                )
-            })?;
-        let config_directory = match engine {
-            CompanionEngine::Pi => Path::new(".pi"),
-            CompanionEngine::Omp => projected("PI_CONFIG_DIR").unwrap_or_else(|| Path::new(".omp")),
-        };
-        home.join(config_directory).join("agent")
-    };
-    let destination = agent_directory.join("extensions/runroom-agent-state.ts");
-    if !destination.is_absolute()
-        || destination.as_os_str().as_bytes().contains(&0)
-        || destination.as_os_str().as_bytes()[1..]
-            .split(|byte| *byte == b'/')
-            .any(|component| component.is_empty() || component == b"." || component == b"..")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "agent extension destination must be normalized, absolute, and contain no NUL: {}",
-                destination.display()
-            ),
-        ));
-    }
-    Ok(destination)
-}
-
 fn descriptor_herdr_value<'a>(name: &str, value: Option<&'a str>) -> io::Result<&'a str> {
     validate_identity_value(
         name,
@@ -772,11 +869,13 @@ struct LaunchDescriptor<'a> {
     runtime_profile: &'a str,
     workspace: DescriptorWorkspace<'a>,
     agent: DescriptorAgent<'a>,
-    herdr: DescriptorHerdr<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    herdr: Option<DescriptorHerdr<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     activity_socket: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_agent: Option<&'static str>,
+    harness_adapter: &'static str,
 }
 
 #[derive(Serialize)]
@@ -869,11 +968,20 @@ fn current_terminal_herdr_context() -> io::Result<Option<HerdrContext>> {
 fn create_launch_descriptor(
     launch: &PreparedLaunch,
     config: &LauncherConfig,
-    herdr: &HerdrContext,
+    herdr: Option<&HerdrContext>,
     activity_socket: Option<&Path>,
 ) -> io::Result<File> {
-    let workspace_id = descriptor_herdr_value("HERDR_WORKSPACE_ID", herdr.workspace_id.as_deref())?;
-    let pane_id = descriptor_herdr_value("HERDR_PANE_ID", herdr.pane_id.as_deref())?;
+    let herdr = herdr
+        .map(|herdr| {
+            Ok::<_, io::Error>(DescriptorHerdr {
+                workspace_id: descriptor_herdr_value(
+                    "HERDR_WORKSPACE_ID",
+                    herdr.workspace_id.as_deref(),
+                )?,
+                pane_id: descriptor_herdr_value("HERDR_PANE_ID", herdr.pane_id.as_deref())?,
+            })
+        })
+        .transpose()?;
     let workspace_path = config
         .runtime
         .bind_mounts
@@ -913,24 +1021,15 @@ fn create_launch_descriptor(
             origin,
         },
         agent: DescriptorAgent {
-            id: pane_id,
+            id: herdr
+                .as_ref()
+                .map_or(launch.instance_id.0.as_str(), |context| context.pane_id),
             kind: "persistent",
         },
-        herdr: DescriptorHerdr {
-            workspace_id,
-            pane_id,
-        },
+        herdr,
         activity_socket,
-        session_agent: match config
-            .command
-            .executable
-            .file_name()
-            .and_then(|name| name.to_str())
-        {
-            Some("pi") => Some("pi"),
-            Some("omp") => Some("omp"),
-            _ => None,
-        },
+        session_agent: select(config.harness_adapter, &config.command).session_agent(),
+        harness_adapter: select(config.harness_adapter, &config.command).name(),
     };
 
     debug!(
@@ -971,38 +1070,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pi_companion_uses_foreground_engine_and_projected_pi_directory() {
-        let mut runtime = reporting_runtime();
-        let pi = ForegroundCommand {
-            executable: "/opt/agents/pi".into(),
-            arguments: Vec::new(),
-        };
-        assert_eq!(companion_engine(&pi), CompanionEngine::Pi);
-        assert_eq!(
-            extension_destination(&runtime, companion_engine(&pi)).unwrap(),
-            Path::new("/home/sandbox/.pi/agent/extensions/runroom-agent-state.ts"),
+    fn current_terminal_is_default_and_new_tab_is_independent_of_worktree() {
+        let config = LauncherConfig::new(
+            "/control.sock",
+            "coding".to_owned(),
+            "pi".to_owned(),
+            ForegroundCommand {
+                executable: "pi".into(),
+                arguments: Vec::new(),
+            },
+            reporting_runtime(),
         );
-        runtime.environment.push(EnvironmentVariable {
-            name: "PI_CONFIG_DIR".into(),
-            value: ".custom-omp".into(),
-        });
+        assert!(config.no_multiplex);
+        assert_eq!(config.workspace_selection, WorkspaceSelection::Here);
+        let named = config
+            .clone()
+            .workspace_name(WorkspaceName("review".to_owned()));
+        assert!(named.no_multiplex);
+        for selected in [config, named] {
+            let workspace = selected.workspace_selection.clone();
+            let routed = selected.new_tab(true);
+            assert!(!routed.no_multiplex);
+            assert_eq!(routed.workspace_selection, workspace);
+            let current = routed.new_tab(false);
+            assert!(current.no_multiplex);
+            assert_eq!(current.workspace_selection, workspace);
+        }
+    }
+
+    #[test]
+    fn rpc_workers_drop_tab_routing_but_preserve_selected_worktree_and_option_values() {
+        let replay = [
+            "--new-tab",
+            "--worktree",
+            "stale",
+            "--verbose",
+            "--command",
+            "--new-tab",
+            "--mount",
+            "/host@/guest:ro",
+        ]
+        .map(str::to_owned);
+        let expected = [
+            "--verbose",
+            "--command",
+            "--new-tab",
+            "--mount",
+            "/host@/guest:ro",
+        ]
+        .map(str::to_owned);
         assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Pi).unwrap(),
-            Path::new("/home/sandbox/.pi/agent/extensions/runroom-agent-state.ts"),
+            rpc_worker_arguments(&replay, &WorkspaceSelection::Here),
+            expected
         );
-        runtime.environment.push(EnvironmentVariable {
-            name: "PI_CODING_AGENT_DIR".into(),
-            value: "/custom/pi-agent".into(),
-        });
+        let mut named = expected.to_vec();
+        named.extend(["--worktree".to_owned(), "review".to_owned()]);
         assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Pi).unwrap(),
-            Path::new("/custom/pi-agent/extensions/runroom-agent-state.ts"),
+            rpc_worker_arguments(
+                &replay,
+                &WorkspaceSelection::Named(WorkspaceName("review".to_owned())),
+            ),
+            named
         );
-        let omp = ForegroundCommand {
-            executable: "/opt/agents/omp".into(),
-            arguments: Vec::new(),
-        };
-        assert_eq!(companion_engine(&omp), CompanionEngine::Omp);
+        assert_eq!(
+            replay_mount_arguments(&replay),
+            ["/host@/guest:ro".to_owned()]
+        );
     }
 
     #[test]
@@ -1029,6 +1162,7 @@ mod tests {
             },
             reporting_runtime(),
         );
+        assert_eq!(config.workspace_selection, WorkspaceSelection::Here);
         let herdr = HerdrContext {
             workspace_id: Some("workspace".to_owned()),
             pane_id: Some("pane".to_owned()),
@@ -1058,7 +1192,8 @@ mod tests {
                 destination: PathBuf::from(destination),
                 access: BindAccess::ReadWrite,
             }];
-            let descriptor = create_launch_descriptor(&launch, &config, &herdr, None).unwrap();
+            let descriptor =
+                create_launch_descriptor(&launch, &config, Some(&herdr), None).unwrap();
             let descriptor: serde_json::Value = serde_json::from_reader(descriptor).unwrap();
             assert_eq!(descriptor["workspace"]["path"], destination);
             assert_eq!(
@@ -1067,7 +1202,7 @@ mod tests {
             );
         }
         config.runtime.bind_mounts.clear();
-        let error = create_launch_descriptor(&launch, &config, &herdr, None).unwrap_err();
+        let error = create_launch_descriptor(&launch, &config, Some(&herdr), None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -1087,12 +1222,13 @@ mod tests {
                 "custom",
                 "--herdr-agent",
                 "stale:pi",
+                "--worktree",
+                "stale-worktree",
                 "--workspace-directory",
                 "-original",
                 "--network",
                 "private",
-                "--here",
-                "--no-worktree",
+                "--new-tab",
                 "--cpu-count",
                 "2",
                 "--mount",
@@ -1125,8 +1261,36 @@ mod tests {
                 "rr:pi",
                 "--continuation-token",
                 "token",
-                "--name",
+                "--worktree",
                 "original",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn directory_continuation_drops_initial_named_worktree_selection() {
+        let continuation = LauncherContinuation {
+            socket_path: "/unused.sock".into(),
+            profile: "custom".to_owned(),
+            agent_label: "rr:pi".to_owned(),
+            command: "pi".to_owned(),
+            mount_arguments: Vec::new(),
+            workspace: WorkspaceSelection::Here,
+            replay_arguments: ["--worktree", "initial", "--new-tab", "--command", "pi"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        assert_eq!(
+            continuation_arguments("token", continuation),
+            [
+                "launcher",
+                "--command",
+                "pi",
+                "--herdr-agent",
+                "rr:pi",
+                "--continuation-token",
+                "token",
             ]
             .map(OsString::from)
         );
@@ -1157,7 +1321,6 @@ mod tests {
                 "omp --model 'configured model'",
                 "--continuation-token",
                 "token",
-                "--no-worktree",
             ]
             .map(OsString::from)
         );
@@ -1257,66 +1420,6 @@ mod tests {
             projected_activity_socket(&control_socket, &runtime).unwrap(),
             Some(PathBuf::from("/runtime/runroom/activity/status.sock")),
         );
-    }
-
-    #[test]
-    fn companion_uses_projected_agent_directory_configuration() {
-        let mut runtime = reporting_runtime();
-        assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Omp).unwrap(),
-            Path::new("/home/sandbox/.omp/agent/extensions/runroom-agent-state.ts"),
-        );
-        runtime.environment.extend([
-            EnvironmentVariable {
-                name: "HOME".into(),
-                value: "/projected/home".into(),
-            },
-            EnvironmentVariable {
-                name: "PI_CONFIG_DIR".into(),
-                value: ".custom-omp".into(),
-            },
-        ]);
-        assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Omp).unwrap(),
-            Path::new("/projected/home/.custom-omp/agent/extensions/runroom-agent-state.ts"),
-        );
-        runtime.environment.push(EnvironmentVariable {
-            name: "PI_CODING_AGENT_DIR".into(),
-            value: "/custom/agent".into(),
-        });
-        assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Omp).unwrap(),
-            Path::new("/custom/agent/extensions/runroom-agent-state.ts"),
-        );
-        runtime.environment.push(EnvironmentVariable {
-            name: "PI_CODING_AGENT_DIR".into(),
-            value: "/last/agent".into(),
-        });
-        assert_eq!(
-            extension_destination(&runtime, CompanionEngine::Omp).unwrap(),
-            Path::new("/last/agent/extensions/runroom-agent-state.ts"),
-        );
-    }
-
-    #[test]
-    fn companion_rejects_nonabsolute_and_unnormalized_runtime_destinations() {
-        for directory in [
-            "relative",
-            "/home/../agent",
-            "/home/./agent",
-            "/home//agent",
-            "/home/\0agent",
-        ] {
-            let mut runtime = reporting_runtime();
-            runtime.environment.push(EnvironmentVariable {
-                name: "PI_CODING_AGENT_DIR".into(),
-                value: directory.into(),
-            });
-            assert!(
-                extension_destination(&runtime, CompanionEngine::Omp).is_err(),
-                "{directory:?}"
-            );
-        }
     }
 
     #[test]

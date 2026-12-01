@@ -1,0 +1,42 @@
+{
+  "name": "@runroom/paseo-plugin",
+  "version": "0.1.0",
+  "description": "Attach daemon-owned Runroom Pi and OMP RPC rooms as native Paseo agents",
+  "type": "module",
+  "private": true,
+  "files": [
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test server/*.test.ts"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.13.0",
+    "@getpaseo/plugin": "0.13.0",
+    "@getpaseo/protocol": "0.13.0",
+    "zod": "^4.4.3"
+  },
+  "peerDependencies": {
+    "react": ">=19.1.0 <20",
+    "react-native": ">=0.81.5 <0.87"
+  },
+  "peerDependenciesMeta": {
+    "react-native": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.2.0",
+    "react": "19.2.3",
+    "react-native": "0.86.3",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3"
+  }
+}

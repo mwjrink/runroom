@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ActivityState, ActivityUpdate, AgentSession, HerdrContext, InstanceId, InstanceRecord,
+    ActivityState, ActivityUpdate, FreezerState, HerdrContext, InstanceId, InstanceRecord,
     InstanceState, LaunchHandoff, LaunchRequest, LauncherContinuation, PrepareLaunchRequest,
     PreparedLaunch, ProcessId, ProjectId, PrunedWorktrees, ResolvedWorkspace, ResourceLimits,
     RetiredWorkspace, ServiceAction, ServiceConfiguration, ServiceResult, StopMode, WorkspaceName,
@@ -278,6 +278,9 @@ struct WireRequest {
 #[allow(clippy::large_enum_variant)] // One bounded IPC envelope; avoid a heap allocation per request.
 #[serde(rename_all = "snake_case", tag = "type", deny_unknown_fields)]
 enum WireRequestOperation {
+    Rpc {
+        request: crate::protocol::RpcRequest,
+    },
     PrepareLaunch {
         current_directory: Vec<u8>,
         name: Option<String>,
@@ -306,6 +309,12 @@ enum WireRequestOperation {
         id: String,
         mode: WireStopMode,
     },
+    FreezeInstance {
+        id: String,
+    },
+    ThawInstance {
+        id: String,
+    },
     RetireWorkspace {
         current_directory: Vec<u8>,
         name: String,
@@ -324,6 +333,12 @@ impl TryFrom<&ControlRequest> for WireRequest {
 
     fn try_from(request: &ControlRequest) -> io::Result<Self> {
         let operation = match &request.operation {
+            ControlOperation::Rpc(request) => {
+                validate_rpc_request(request)?;
+                WireRequestOperation::Rpc {
+                    request: request.clone(),
+                }
+            }
             ControlOperation::PrepareLaunch(request) => wire_prepare_launch(request)?,
             ControlOperation::ResumeLaunch { token, herdr } => {
                 validate_name(token, "continuation token")?;
@@ -353,6 +368,14 @@ impl TryFrom<&ControlRequest> for WireRequest {
                     id: id.0.clone(),
                     mode: (*mode).into(),
                 }
+            }
+            ControlOperation::FreezeInstance { id } => {
+                validate_name(&id.0, "instance ID")?;
+                WireRequestOperation::FreezeInstance { id: id.0.clone() }
+            }
+            ControlOperation::ThawInstance { id } => {
+                validate_name(&id.0, "instance ID")?;
+                WireRequestOperation::ThawInstance { id: id.0.clone() }
             }
             ControlOperation::RetireWorkspace {
                 current_directory,
@@ -395,6 +418,10 @@ impl TryFrom<WireRequest> for ControlRequest {
     #[allow(clippy::too_many_lines)] // Exhaustive wire-operation decoding and validation stay together.
     fn try_from(request: WireRequest) -> io::Result<Self> {
         let operation = match request.operation {
+            WireRequestOperation::Rpc { request } => {
+                validate_rpc_request(&request)?;
+                ControlOperation::Rpc(request)
+            }
             WireRequestOperation::PrepareLaunch {
                 current_directory,
                 name,
@@ -469,6 +496,14 @@ impl TryFrom<WireRequest> for ControlRequest {
                     mode: mode.into(),
                 }
             }
+            WireRequestOperation::FreezeInstance { id } => {
+                validate_name(&id, "instance ID")?;
+                ControlOperation::FreezeInstance { id: InstanceId(id) }
+            }
+            WireRequestOperation::ThawInstance { id } => {
+                validate_name(&id, "instance ID")?;
+                ControlOperation::ThawInstance { id: InstanceId(id) }
+            }
             WireRequestOperation::RetireWorkspace {
                 current_directory,
                 name,
@@ -509,6 +544,9 @@ struct WireResponse {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type", deny_unknown_fields)]
 enum WireResult {
+    Rpc {
+        result: crate::protocol::RpcResult,
+    },
     LaunchPrepared {
         launch: WirePreparedLaunch,
     },
@@ -523,6 +561,12 @@ enum WireResult {
         instance: Option<WireInstanceRecord>,
     },
     InstanceStopped {
+        instance: WireInstanceRecord,
+    },
+    InstanceFrozen {
+        instance: WireInstanceRecord,
+    },
+    InstanceThawed {
         instance: WireInstanceRecord,
     },
     WorkspaceRetired {
@@ -609,6 +653,8 @@ struct WireInstanceRecord {
     limits: WireResourceLimits,
     leader: u32,
     state: WireInstanceState,
+    #[serde(default)]
+    freezer_state: FreezerState,
     activity: Option<WireActivity>,
     herdr: Option<WireHerdrContext>,
     created_at_ms: u64,
@@ -693,7 +739,7 @@ struct WireHerdrContext {
 struct WireActivity {
     state: WireActivityState,
     message: Option<String>,
-    session: Option<AgentSession>,
+    session: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -715,6 +761,9 @@ impl TryFrom<&ControlResponse> for WireResponse {
 
     fn try_from(response: &ControlResponse) -> io::Result<Self> {
         let result = match &response.result {
+            Ok(ControlResult::Rpc(result)) => Ok(WireResult::Rpc {
+                result: result.clone(),
+            }),
             Ok(ControlResult::LaunchPrepared(launch)) => Ok(WireResult::LaunchPrepared {
                 launch: wire_launch(launch)?,
             }),
@@ -739,6 +788,12 @@ impl TryFrom<&ControlResponse> for WireResponse {
                 instance: instance.as_ref().map(wire_instance).transpose()?,
             }),
             Ok(ControlResult::InstanceStopped(instance)) => Ok(WireResult::InstanceStopped {
+                instance: wire_instance(instance)?,
+            }),
+            Ok(ControlResult::InstanceFrozen(instance)) => Ok(WireResult::InstanceFrozen {
+                instance: wire_instance(instance)?,
+            }),
+            Ok(ControlResult::InstanceThawed(instance)) => Ok(WireResult::InstanceThawed {
                 instance: wire_instance(instance)?,
             }),
             Ok(ControlResult::WorkspaceRetired(workspace)) => {
@@ -804,6 +859,7 @@ impl TryFrom<WireResponse> for ControlResponse {
 
     fn try_from(response: WireResponse) -> io::Result<Self> {
         let result = match response.result {
+            Ok(WireResult::Rpc { result }) => Ok(ControlResult::Rpc(result)),
             Ok(WireResult::LaunchPrepared { launch }) => {
                 Ok(ControlResult::LaunchPrepared(model_launch(launch)?))
             }
@@ -827,6 +883,12 @@ impl TryFrom<WireResponse> for ControlResponse {
             )),
             Ok(WireResult::InstanceStopped { instance }) => {
                 Ok(ControlResult::InstanceStopped(model_instance(instance)?))
+            }
+            Ok(WireResult::InstanceFrozen { instance }) => {
+                Ok(ControlResult::InstanceFrozen(model_instance(instance)?))
+            }
+            Ok(WireResult::InstanceThawed { instance }) => {
+                Ok(ControlResult::InstanceThawed(model_instance(instance)?))
             }
             Ok(WireResult::WorkspaceRetired { workspace }) => {
                 validate_name(&workspace.project, "project ID")?;
@@ -1119,6 +1181,7 @@ fn wire_instance(instance: &InstanceRecord) -> io::Result<WireInstanceRecord> {
         limits: (&instance.limits).into(),
         leader: instance.leader.0.get(),
         state: instance.state.into(),
+        freezer_state: instance.freezer_state,
         activity: instance.activity.as_ref().map(Into::into),
         herdr: instance.herdr.as_ref().map(Into::into),
         created_at_ms: instance.created_at_ms,
@@ -1159,6 +1222,7 @@ fn model_instance(instance: WireInstanceRecord) -> io::Result<InstanceRecord> {
         limits,
         leader: ProcessId(leader),
         state: instance.state.into(),
+        freezer_state: instance.freezer_state,
         activity,
         herdr,
         created_at_ms: instance.created_at_ms,
@@ -1363,21 +1427,34 @@ fn validate_activity(activity: &ActivityUpdate) -> io::Result<()> {
         validate_diagnostic(message, "activity message")?;
     }
     if let Some(session) = &activity.session {
-        validate_session(session)?;
+        validate_harness_metadata(session)?;
     }
     Ok(())
 }
 
-pub(crate) fn validate_session(session: &AgentSession) -> io::Result<()> {
-    if session.reference.is_empty()
-        || session.reference.len() > 4096
-        || session.reference.chars().any(char::is_control)
-    {
-        return Err(invalid_input(
-            "session reference is empty, exceeds 4096 bytes, or contains control characters",
-        ));
+pub(crate) fn validate_harness_metadata(metadata: &serde_json::Value) -> io::Result<()> {
+    const LIMIT: usize = 16 * 1024;
+    struct BoundedCounter {
+        bytes: usize,
     }
-    Ok(())
+    impl Write for BoundedCounter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > LIMIT - self.bytes {
+                return Err(invalid_input("harness metadata exceeds 16384 bytes"));
+            }
+            self.bytes += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    if !metadata.is_object() {
+        return Err(invalid_input("harness metadata must be a JSON object"));
+    }
+    serde_json::to_writer(BoundedCounter { bytes: 0 }, metadata)
+        .map_err(|error| invalid_input(error.to_string()))
 }
 
 fn validate_diagnostic(value: &str, field: &str) -> io::Result<()> {
@@ -1503,13 +1580,226 @@ fn validate_agent_label(label: &str) -> io::Result<()> {
     }
 }
 
+fn validate_rpc_request(request: &crate::protocol::RpcRequest) -> io::Result<()> {
+    use crate::protocol::RpcRequest;
+    match request {
+        RpcRequest::Start {
+            arguments,
+            environment,
+            current_directory,
+            profile,
+            ..
+        } => {
+            validate_path(current_directory.as_os_str())?;
+            validate_name(profile, "profile")?;
+            if arguments.len() > 512 || environment.len() > 4096 {
+                return Err(invalid_input(
+                    "RPC launch exceeds argument/environment limits",
+                ));
+            }
+            for argument in arguments {
+                if argument.len() > MAX_COMMAND_LEN || argument.contains('\0') {
+                    return Err(invalid_input("invalid RPC launcher argument"));
+                }
+            }
+            for (name, value) in environment {
+                if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                    return Err(invalid_input("invalid RPC launcher environment"));
+                }
+            }
+        }
+        RpcRequest::Attach { id } => validate_name(id, "RPC session ID")?,
+        RpcRequest::Register {
+            id,
+            instance_id,
+            current_directory,
+            sandbox_directory,
+        } => {
+            validate_name(id, "RPC session ID")?;
+            validate_name(instance_id, "instance ID")?;
+            validate_path(current_directory.as_os_str())?;
+            validate_path(sandbox_directory.as_os_str())?;
+        }
+        RpcRequest::List => {}
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn trusted_agent_label_uses_herdr_bounds_and_wire_revision() {
-        assert_eq!(MAGIC, *b"RRM\x02");
+    fn freezer_requests_use_stable_tags_and_validate_ids_without_authorization() {
+        for (tag, operation) in [
+            (
+                "freeze_instance",
+                ControlOperation::FreezeInstance {
+                    id: InstanceId("instance-1".to_owned()),
+                },
+            ),
+            (
+                "thaw_instance",
+                ControlOperation::ThawInstance {
+                    id: InstanceId("instance-1".to_owned()),
+                },
+            ),
+        ] {
+            let request = ControlRequest {
+                request_id: 7,
+                operation,
+            };
+            let wire = WireRequest::try_from(&request).unwrap();
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap()["operation"]["type"],
+                tag
+            );
+            let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+            write_control_request(&mut sender, &request).unwrap();
+            assert_eq!(read_control_request(&mut receiver).unwrap(), request);
+            for id in ["", "bad\nid", "bad\0id"] {
+                let invalid = serde_json::json!({
+                    "request_id": 7, "operation": {"type": tag, "id": id},
+                });
+                write_json_frame(&mut sender, REQUEST_KIND, &invalid).unwrap();
+                assert!(read_control_request(&mut receiver).is_err());
+                let operation = if tag == "freeze_instance" {
+                    ControlOperation::FreezeInstance {
+                        id: InstanceId(id.to_owned()),
+                    }
+                } else {
+                    ControlOperation::ThawInstance {
+                        id: InstanceId(id.to_owned()),
+                    }
+                };
+                assert!(
+                    WireRequest::try_from(&ControlRequest {
+                        request_id: 7,
+                        operation
+                    })
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    fn freezer_instance(freezer_state: FreezerState) -> InstanceRecord {
+        InstanceRecord {
+            id: InstanceId("instance-1".to_owned()),
+            scope_handle: "runroom-instance-1.scope".to_owned(),
+            workspace: directory_workspace(),
+            profile: "native".to_owned(),
+            agent_label: "omp".to_owned(),
+            replay_arguments: vec!["--profile".to_owned(), "pi".to_owned()],
+            limits: ResourceLimits::default(),
+            leader: ProcessId(std::num::NonZeroU32::new(42).unwrap()),
+            state: InstanceState::Running,
+            freezer_state,
+            activity: Some(ActivityUpdate {
+                state: ActivityState::Working,
+                message: Some("in progress".to_owned()),
+                session: Some(serde_json::json!({"agent": "omp"})),
+            }),
+            herdr: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        }
+    }
+
+    #[test]
+    fn freezer_response_frames_preserve_complete_snapshots_and_transition_states() {
+        for (state, encoded) in [
+            (FreezerState::Thawed, "thawed"),
+            (FreezerState::Freezing, "freezing"),
+            (FreezerState::Frozen, "frozen"),
+            (FreezerState::Thawing, "thawing"),
+        ] {
+            for frozen_result in [true, false] {
+                let instance = freezer_instance(state);
+                let result = if frozen_result {
+                    ControlResult::InstanceFrozen(instance)
+                } else {
+                    ControlResult::InstanceThawed(instance)
+                };
+                let response = ControlResponse {
+                    request_id: 9,
+                    result: Ok(result),
+                };
+                let wire = WireResponse::try_from(&response).unwrap();
+                let value = serde_json::to_value(&wire).unwrap();
+                let result = &value["result"]["Ok"];
+                assert_eq!(
+                    result["type"],
+                    if frozen_result {
+                        "instance_frozen"
+                    } else {
+                        "instance_thawed"
+                    }
+                );
+                assert_eq!(result["instance"]["freezer_state"], encoded);
+                let (mut sender, mut receiver) = UnixStream::pair().unwrap();
+                write_control_response(&mut sender, &response).unwrap();
+                assert_eq!(read_control_response(&mut receiver).unwrap(), response);
+            }
+        }
+    }
+
+    #[test]
+    fn older_instance_wire_defaults_to_thawed_and_unknown_freezer_states_fail() {
+        let instance = freezer_instance(FreezerState::Thawed);
+        let mut value = serde_json::to_value(wire_instance(&instance).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("freezer_state");
+        let wire: WireInstanceRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(model_instance(wire).unwrap(), instance);
+        for invalid in ["stopped", "Frozen", "", "unknown"] {
+            value["freezer_state"] = serde_json::json!(invalid);
+            assert!(serde_json::from_value::<WireInstanceRecord>(value.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn harness_metadata_is_bounded_json_without_provider_validation() {
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("object required"),
+            serde_json::json!(1),
+        ] {
+            assert!(validate_harness_metadata(&invalid).is_err());
+        }
+        // The adapter, not transport, owns provider schema and reference rules.
+        assert!(
+            validate_harness_metadata(&serde_json::json!({
+                "agent": "custom", "reference": "", "nested": {"arguments": ["\n"]},
+            }))
+            .is_ok()
+        );
+        let overhead = serde_json::to_vec(&serde_json::json!({"data": ""}))
+            .unwrap()
+            .len();
+        let boundary = serde_json::json!({"data": "x".repeat(16 * 1024 - overhead)});
+        assert!(validate_harness_metadata(&boundary).is_ok());
+        let oversized = serde_json::json!({"data": "x".repeat(16 * 1024 - overhead + 1)});
+        assert!(validate_harness_metadata(&oversized).is_err());
+        let escaped = serde_json::json!({"data": "\n".repeat(8192)});
+        assert!(validate_harness_metadata(&escaped).is_err());
+    }
+
+    #[test]
+    fn activity_wire_preserves_v2_session_key_for_arbitrary_metadata() {
+        let activity = ActivityUpdate {
+            state: ActivityState::Idle,
+            message: Some("ready".to_owned()),
+            session: Some(serde_json::json!({"arguments": ["--document", "current"]})),
+        };
+        let value = serde_json::to_value(WireActivity::from(&activity)).unwrap();
+        assert_eq!(value["session"], *activity.session.as_ref().unwrap());
+        assert!(value.get("metadata").is_none());
+        let wire: WireActivity = serde_json::from_value(value).unwrap();
+        assert_eq!(ActivityUpdate::from(wire), activity);
+    }
+
+    #[test]
+    fn trusted_agent_label_uses_herdr_bounds() {
         for label in ["", "bad\nlabel", "bad\0label", "bad\u{85}label"] {
             assert!(validate_agent_label(label).is_err());
         }
@@ -1530,8 +1820,7 @@ mod tests {
             "none",
             "--cpu-cores",
             "1,3",
-            "--here",
-            "--no-worktree",
+            "--new-tab",
             "--mount",
             "/source@/target:ro",
             "--command",

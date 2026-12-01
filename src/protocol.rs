@@ -14,7 +14,7 @@ use crate::model::{
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Exact-match control wire revision, encoded in the frame magic.
-pub const CONTROL_WIRE_VERSION: u8 = 2;
+pub const CONTROL_WIRE_VERSION: u8 = 4;
 
 /// Request envelope accepted after a successful handshake.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,6 +27,7 @@ pub struct ControlRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::large_enum_variant)] // Bounded request metadata; avoid an allocation per launch.
 pub enum ControlOperation {
+    Rpc(RpcRequest),
     PrepareLaunch(PrepareLaunchRequest),
     ResumeLaunch {
         token: String,
@@ -42,6 +43,12 @@ pub enum ControlOperation {
     StopInstance {
         id: InstanceId,
         mode: StopMode,
+    },
+    FreezeInstance {
+        id: InstanceId,
+    },
+    ThawInstance {
+        id: InstanceId,
     },
     RetireWorkspace {
         current_directory: PathBuf,
@@ -66,12 +73,15 @@ pub struct ControlResponse {
 /// Successful results for the typed daemon operations.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlResult {
+    Rpc(RpcResult),
     LaunchPrepared(PreparedLaunch),
     LaunchRedirected,
     LaunchContinuation(LauncherContinuation),
     Instances(Vec<InstanceRecord>),
     Instance(Option<InstanceRecord>),
     InstanceStopped(InstanceRecord),
+    InstanceFrozen(InstanceRecord),
+    InstanceThawed(InstanceRecord),
     WorkspaceRetired(RetiredWorkspace),
     WorkspaceMetadataRepaired(PrunedWorktrees),
     Services(ServiceResult),
@@ -82,4 +92,39 @@ pub enum ControlResult {
 pub struct ControlError {
     pub code: String,
     pub message: String,
+}
+
+/// Host-only managed harness transport operations.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RpcRequest {
+    Start {
+        arguments: Vec<String>,
+        environment: Vec<(String, String)>,
+        current_directory: PathBuf,
+        profile: String,
+        adapter: crate::harness::HarnessAdapterKind,
+    },
+    List,
+    Attach {
+        id: String,
+    },
+    Register {
+        id: String,
+        instance_id: String,
+        current_directory: PathBuf,
+        sandbox_directory: PathBuf,
+    },
+}
+
+/// RPC discovery/registration results; attachment switches to framed streaming.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RpcResult {
+    Session {
+        session: crate::process::rpc::RpcSession,
+    },
+    Sessions {
+        sessions: Vec<crate::process::rpc::RpcSession>,
+    },
 }

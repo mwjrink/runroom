@@ -6,8 +6,10 @@
 # Mount destinations and daemon state/workspace paths also accept ~.
 # Other host paths accept ~. Omitted mount destinations use the expanded source path.
 # Named Herdr discovery uses the daemon's PATH, not a hard-coded installation path.
-# --here runs in the current shell/pane, retaining its Herdr identity when present.
-# --no-worktree uses the exact current directory; combine with --here to avoid a new tab.
+# Launches run in the current shell/pane, retaining its Herdr identity when present.
+# The default uses the exact current directory, including outside Git.
+# --new-tab explicitly opens a tab in the running default Herdr session.
+# --worktree NAME independently creates/reuses a named managed Git worktree.
 # network = "host" shares host interfaces/sockets; "none" denies external networking.
 # "private" hides host interfaces/sockets but permits IPv4 internet/LAN access via slirp4netns.
 # Private requires Bubblewrap, slirp4netns on host PATH, and /dev/net/tun; startup waits for readiness.
@@ -22,6 +24,13 @@
 # Herdr reports the foreground command basename, not the profile name.
 # Optional profile/base herdr_agent = "rr:omp" overrides that label. Warning:
 # differing from a detected Pi/OMP label can break resume in unmodified Herdr.
+# harness_adapter = "auto" selects Pi/OMP by command; unknown commands use generic behavior.
+# "none" disables companion injection, not activity reporting or relaunch.
+# Explicit "pi"/"omp" overrides automatic detection for compatible commands.
+# rpc = true enables daemon-owned harness stdin/stdout and launch-and-return.
+# Pi/OMP adapters select RPC mode; generic commands must implement their own protocol.
+# rpc-list --json discovers live rooms; rpc-attach ID controls one without owning its lifetime.
+# --rpc / --no-rpc override profile/base; streams do not survive daemon restart.
 
 runtime = "bubblewrap"
 socket = "/run/user/@UID@/runroom/control.sock"
@@ -29,10 +38,13 @@ socket = "/run/user/@UID@/runroom/control.sock"
 [launcher]
 profile = "pi"
 verbose = false
+# worktree = "docs" # Named-worktree setting; CLI launches require explicit --worktree.
 
 # Shared by every runnable profile; cannot be launched directly.
 [launcher.base]
 project_environment = true
+harness_adapter = "auto"
+rpc = false
 identity = "herdr"
 network = "host"
 cpu_cores = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
@@ -57,6 +69,11 @@ environment = [
   "RUNROOM_INITIAL_PROFILE",
 ]
 bind_mounts = [
+  # Opt-in whole system installation/config visibility for program dependencies.
+  # These mounts are not injected by the runtime; remove or narrow for stricter rooms.
+  { source = "/usr", access = "ro" },
+  { source = "/etc", access = "ro" },
+
   # Workspace
   { source = "@workspace", destination = "/workspace", access = "rw" },
 

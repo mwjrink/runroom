@@ -15,3 +15,6 @@ perf.data*
 .idea/
 .vscode/
 examples/
+
+# Paseo integration development dependencies
+/integrations/paseo/node_modules/

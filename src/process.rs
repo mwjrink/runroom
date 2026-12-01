@@ -11,6 +11,7 @@ mod daemon;
 mod launcher;
 mod network;
 mod registry;
+pub mod rpc;
 
 pub use client::HostClient;
 pub use daemon::{Daemon, DaemonConfig, LocalCaller};

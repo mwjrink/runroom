@@ -1,0 +1,33 @@
+{
+  "stage": "interview",
+  "title": "Stable USB endpoints and live hotplug",
+  "goalSlug": "usb-hotplug",
+  "questions": [
+    {
+      "id": "initial-absence",
+      "prompt": "What should happen if a selected USB device is absent when a room starts?",
+      "description": "In either choice, unplugging after launch does not terminate the room, and reconnecting restores the stable endpoint. Existing device entries already have a required setting.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Keep the existing required default: initial absence prevents launch; required = false starts the room and waits for attachment. This preserves one consistent device policy instead of a USB-specific default.",
+      "recommendedOptionIds": ["existing-required"],
+      "options": [
+        { "id": "existing-required", "label": "Keep required-by-default; optional grants can wait" },
+        { "id": "usb-optional", "label": "USB grants wait by default; required = true can prevent launch" }
+      ],
+      "required": true
+    },
+    {
+      "id": "host-privileges",
+      "prompt": "What host privilege boundary should hotplug support use?",
+      "description": "Mount updates require authority in the room's namespaces. We will prove normal-user namespace entry and real-node bind replacement before committing to the mechanism; it is not yet verified. This choice decides what happens if that proof fails on a host.",
+      "answerMode": "single-custom",
+      "recommendedAnswer": "Keep the daemon and its helpers under the launching user, using authority only in the owned sandbox namespaces. If the host cannot support that, report hotplug as unsupported; do not add automatic root escalation or a privileged host service.",
+      "recommendedOptionIds": ["user-owned"],
+      "options": [
+        { "id": "user-owned", "label": "Normal-user only; unsupported hosts get an explicit error" },
+        { "id": "admin-opt-in", "label": "Allow an explicitly installed privileged helper if necessary" }
+      ],
+      "required": true
+    }
+  ]
+}

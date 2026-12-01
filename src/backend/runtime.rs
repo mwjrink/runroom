@@ -149,6 +149,9 @@ impl BubblewrapRuntimeBackend {
                 .then_with(|| left.destination.cmp(&right.destination))
         });
         let data_overlays = private_data_directories(&mounts, data_files)?;
+        if resolver_descriptor.is_some() {
+            Self::validate_private_resolver_mounts(&mounts)?;
+        }
 
         let mut arguments = Vec::with_capacity(
             48 + mounts.len() * 3
@@ -171,30 +174,19 @@ impl BubblewrapRuntimeBackend {
         if launch.runtime.network != NetworkMode::Host {
             arguments.push(OsString::from("--unshare-net"));
         }
-        push_triplet(&mut arguments, "--ro-bind", "/usr", "/usr");
-        if let Some(descriptor) = resolver_descriptor {
-            Self::append_private_etc(&mut arguments, descriptor)?;
-        } else {
-            push_triplet(&mut arguments, "--ro-bind", "/etc", "/etc");
-        }
-        push_triplet(&mut arguments, "--symlink", "usr/bin", "/bin");
-        push_triplet(&mut arguments, "--symlink", "usr/bin", "/sbin");
-        push_triplet(&mut arguments, "--symlink", "usr/lib", "/lib");
-        push_triplet(&mut arguments, "--symlink", "usr/lib", "/lib64");
-        push_pair(&mut arguments, "--proc", "/proc");
-        push_pair(&mut arguments, "--dev", "/dev");
-        push_pair(&mut arguments, "--tmpfs", "/dev/shm");
-        Self::append_devices(&mut arguments, &launch.runtime.devices);
-        if launch.runtime.network == NetworkMode::Private {
-            push_triplet(&mut arguments, "--dev-bind", "/dev/net/tun", "/dev/net/tun");
-        }
-        push_pair(&mut arguments, "--tmpfs", "/tmp");
-        push_pair(&mut arguments, "--tmpfs", "/var/tmp");
-        push_pair(&mut arguments, "--tmpfs", "/run");
+        Self::append_namespace_mounts(&mut arguments, launch, resolver_descriptor.is_some());
         Self::append_environment(&mut arguments, launch, home);
 
         Self::append_data_directories(&mut arguments, data_files, &data_overlays)?;
-        Self::append_mounts(&mut arguments, mounts, &data_overlays);
+        Self::append_mounts(
+            &mut arguments,
+            &mounts,
+            &data_overlays,
+            resolver_descriptor.is_some(),
+        )?;
+        if let Some(descriptor) = resolver_descriptor {
+            Self::append_private_resolver(&mut arguments, &mounts, descriptor);
+        }
         Self::append_data_files(&mut arguments, data_files);
         push_path_pair(&mut arguments, "--chdir", &sandbox_working_directory);
         arguments.push(OsString::from("--"));
@@ -213,6 +205,45 @@ impl BubblewrapRuntimeBackend {
             arguments,
             working_directory: launch.workspace.path.clone(),
         })
+    }
+
+    fn append_namespace_mounts(
+        arguments: &mut Vec<OsString>,
+        launch: &LaunchSpec,
+        private_resolver: bool,
+    ) {
+        push_triplet(arguments, "--symlink", "usr/bin", "/bin");
+        push_triplet(arguments, "--symlink", "usr/bin", "/sbin");
+        push_triplet(arguments, "--symlink", "usr/lib", "/lib");
+        push_triplet(arguments, "--symlink", "usr/lib", "/lib64");
+        push_pair(arguments, "--proc", "/proc");
+        push_pair(arguments, "--dev", "/dev");
+        push_pair(arguments, "--tmpfs", "/dev/shm");
+        Self::append_devices(arguments, &launch.runtime.devices);
+        if launch.runtime.network == NetworkMode::Private {
+            push_triplet(arguments, "--dev-bind", "/dev/net/tun", "/dev/net/tun");
+        }
+        push_pair(arguments, "--tmpfs", "/tmp");
+        push_pair(arguments, "--tmpfs", "/var/tmp");
+        push_pair(arguments, "--tmpfs", "/run");
+        if private_resolver {
+            push_pair(arguments, "--tmpfs", "/etc");
+        }
+    }
+
+    fn append_private_resolver(
+        arguments: &mut Vec<OsString>,
+        mounts: &[ResolvedBindMount],
+        descriptor: RawFd,
+    ) {
+        arguments.push(OsString::from("--ro-bind-data"));
+        arguments.push(descriptor.to_string().into());
+        arguments.push(OsString::from("/etc/resolv.conf"));
+        if !mounts.iter().any(|mount| {
+            mount.destination == Path::new("/etc") && mount.access == BindAccess::ReadWrite
+        }) {
+            push_pair(arguments, "--remount-ro", "/etc");
+        }
     }
 
     fn append_data_directories(
@@ -263,28 +294,42 @@ impl BubblewrapRuntimeBackend {
         Ok(())
     }
 
+    fn validate_private_resolver_mounts(mounts: &[ResolvedBindMount]) -> Result<(), RuntimeError> {
+        let resolver = Path::new("/etc/resolv.conf");
+        for mount in mounts {
+            if mount.destination.starts_with(resolver)
+                || mount.executable && mount.source.starts_with(resolver)
+            {
+                return Err(RuntimeError::PrivateResolverDestination(
+                    mount.destination.clone(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn append_private_etc(
         arguments: &mut Vec<OsString>,
-        resolver_descriptor: RawFd,
+        mount: &ResolvedBindMount,
     ) -> Result<(), RuntimeError> {
-        // A host resolv.conf is commonly a symlink into /run. Bind-mounting onto
-        // that symlink is rejected by Bubblewrap; replacing it in the host /etc
-        // bind would mutate the host. Project siblings into a private directory
-        // instead, retaining symlinks such as mtab rather than dereferencing them.
-        push_pair(arguments, "--tmpfs", "/etc");
-        let entries = std::fs::read_dir("/etc").map_err(|error| RuntimeError::PrivateEtcIo {
-            path: PathBuf::from("/etc"),
-            message: error.to_string(),
-        })?;
+        // Never bind the host directory containing the resolver: even creating
+        // its mountpoint can write through that bind. Project only the granted
+        // source's siblings into the private /etc, preserving symlinks and access.
+        let entries =
+            std::fs::read_dir(&mount.source).map_err(|error| RuntimeError::PrivateEtcIo {
+                path: mount.source.clone(),
+                message: error.to_string(),
+            })?;
         for entry in entries {
             let entry = entry.map_err(|error| RuntimeError::PrivateEtcIo {
-                path: PathBuf::from("/etc"),
+                path: mount.source.clone(),
                 message: error.to_string(),
             })?;
             if entry.file_name() == "resolv.conf" {
                 continue;
             }
             let path = entry.path();
+            let destination = mount.destination.join(entry.file_name());
             let file_type = entry
                 .file_type()
                 .map_err(|error| RuntimeError::PrivateEtcIo {
@@ -299,17 +344,16 @@ impl BubblewrapRuntimeBackend {
                     })?;
                 arguments.push(OsString::from("--symlink"));
                 arguments.push(target.into_os_string());
-                arguments.push(path.into_os_string());
+                arguments.push(destination.into_os_string());
             } else {
-                arguments.push(OsString::from("--ro-bind"));
-                arguments.push(path.as_os_str().to_owned());
+                arguments.push(OsString::from(match mount.access {
+                    BindAccess::ReadOnly => "--ro-bind",
+                    BindAccess::ReadWrite => "--bind",
+                }));
                 arguments.push(path.into_os_string());
+                arguments.push(destination.into_os_string());
             }
         }
-        arguments.push(OsString::from("--ro-bind-data"));
-        arguments.push(resolver_descriptor.to_string().into());
-        arguments.push(OsString::from("/etc/resolv.conf"));
-        push_pair(arguments, "--remount-ro", "/etc");
         Ok(())
     }
 
@@ -396,33 +440,31 @@ impl BubblewrapRuntimeBackend {
     }
     fn append_mounts(
         arguments: &mut Vec<OsString>,
-        mounts: Vec<ResolvedBindMount>,
+        mounts: &[ResolvedBindMount],
         data_overlays: &[DataDirectoryOverlay],
-    ) {
-        for (index, mount) in mounts.into_iter().enumerate() {
+        private_resolver: bool,
+    ) -> Result<(), RuntimeError> {
+        for (index, mount) in mounts.iter().enumerate() {
             let access = match mount.access {
                 BindAccess::ReadOnly => "--ro-bind",
                 BindAccess::ReadWrite => "--bind",
             };
-            if mount.executable {
+            if private_resolver && mount.destination == Path::new("/etc") {
+                Self::append_private_etc(arguments, mount)?;
+            } else if mount.executable {
                 // Preserve script-relative resources and Node's realpath behavior.
-                // /usr and /etc are already projected read-only.
-                if mount.access == BindAccess::ReadWrite
-                    || (!mount.source.starts_with("/usr") && !mount.source.starts_with("/etc"))
-                {
-                    arguments.push(OsString::from(access));
-                    arguments.push(mount.source.as_os_str().to_owned());
-                    arguments.push(mount.source.as_os_str().to_owned());
-                }
+                arguments.push(OsString::from(access));
+                arguments.push(mount.source.as_os_str().to_owned());
+                arguments.push(mount.source.as_os_str().to_owned());
                 if mount.source != mount.destination {
                     arguments.push(OsString::from("--symlink"));
-                    arguments.push(mount.source.into_os_string());
-                    arguments.push(mount.destination.into_os_string());
+                    arguments.push(mount.source.as_os_str().to_owned());
+                    arguments.push(mount.destination.as_os_str().to_owned());
                 }
             } else {
                 arguments.push(OsString::from(access));
-                arguments.push(mount.source.into_os_string());
-                arguments.push(mount.destination.into_os_string());
+                arguments.push(mount.source.as_os_str().to_owned());
+                arguments.push(mount.destination.as_os_str().to_owned());
             }
             for overlay in data_overlays
                 .iter()
@@ -432,6 +474,7 @@ impl BubblewrapRuntimeBackend {
                 push_path_pair(arguments, "--tmp-overlay", &overlay.destination);
             }
         }
+        Ok(())
     }
 }
 
@@ -679,7 +722,7 @@ fn validate_runtime_mount(source: &Path, destination: &Path) -> Result<(), Runti
     {
         return Err(RuntimeError::InvalidDestination(destination.to_owned()));
     }
-    if ["/", "/usr", "/etc", "/proc", "/dev", "/run", "/tmp"]
+    if ["/", "/proc", "/dev", "/run", "/tmp"]
         .iter()
         .any(|root| destination == Path::new(root) || destination.starts_with(root) && *root != "/")
     {
@@ -757,6 +800,7 @@ pub enum RuntimeError {
     DuplicateForwardPort,
     MissingPrivateResolver,
     PrivateResolverRequiresPrivateNetwork,
+    PrivateResolverDestination(PathBuf),
     PrivateTunUnavailable(String),
     PrivateEtcIo {
         path: PathBuf,
@@ -767,6 +811,14 @@ pub enum RuntimeError {
         path: PathBuf,
         message: String,
     },
+}
+
+fn format_mount_conflict(
+    formatter: &mut Formatter<'_>,
+    description: &str,
+    path: &Path,
+) -> fmt::Result {
+    write!(formatter, "{description}: {}", path.display())
 }
 
 impl Display for RuntimeError {
@@ -785,6 +837,9 @@ impl Display for RuntimeError {
             ),
             Self::PrivateResolverRequiresPrivateNetwork => {
                 formatter.write_str("private resolver injection requires network = \"private\"")
+            }
+            Self::PrivateResolverDestination(path) => {
+                format_mount_conflict(formatter, "private DNS mount conflict", path)
             }
             Self::PrivateTunUnavailable(message) => write!(
                 formatter,
@@ -846,11 +901,7 @@ impl Display for RuntimeError {
                 path.display()
             ),
             Self::DuplicateDestination(path) => {
-                write!(
-                    formatter,
-                    "duplicate runtime bind destination: {}",
-                    path.display()
-                )
+                format_mount_conflict(formatter, "duplicate runtime bind destination", path)
             }
             Self::InvalidDataDescriptor => {
                 formatter.write_str("runtime data file descriptor must be non-negative")
@@ -984,6 +1035,135 @@ mod tests {
     }
 
     #[test]
+    fn private_resolver_rejects_direct_conflicting_grants() {
+        for (source, destination, executable) in [
+            ("/granted/resolver", "/etc/resolv.conf", false),
+            ("/granted/resolver", "/etc/resolv.conf/child", false),
+            ("/etc/resolv.conf", "/opt/tool", true),
+        ] {
+            let mount = ResolvedBindMount {
+                source: PathBuf::from(source),
+                destination: PathBuf::from(destination),
+                access: BindAccess::ReadOnly,
+                executable,
+            };
+            assert_eq!(
+                BubblewrapRuntimeBackend::validate_private_resolver_mounts(&[mount]),
+                Err(RuntimeError::PrivateResolverDestination(PathBuf::from(
+                    destination
+                ))),
+            );
+        }
+    }
+
+    // Opt in where unprivileged Bubblewrap namespaces are available. This tests
+    // filesystem projection independently of TUN availability or slirp setup.
+    #[test]
+    fn private_etc_filesystem() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        use std::io::{Seek, Write};
+        use std::os::fd::AsRawFd;
+
+        if std::env::var_os("RUNROOM_TEST_BUBBLEWRAP").is_none() {
+            return;
+        }
+        let directory = tempfile::tempdir().expect("fixture");
+        let source = directory.path().join("custometc");
+        std::fs::create_dir(&source).expect("custom etc");
+        std::fs::write(source.join("hosts"), b"granted").expect("hosts");
+        let host_resolver = directory.path().join("host-resolver");
+        std::fs::write(&host_resolver, b"host resolver").expect("host resolver");
+        std::os::unix::fs::symlink(&host_resolver, source.join("resolv.conf"))
+            .expect("resolver link");
+        std::os::unix::fs::symlink("hosts", source.join("alias")).expect("alias");
+        let override_source = directory.path().join("override");
+        std::fs::write(&override_source, b"override").expect("override");
+        let mut resolver = tempfile::tempfile().expect("resolver fd");
+        resolver.write_all(b"nameserver 10.0.2.3\n").expect("DNS");
+        fcntl(&resolver, FcntlArg::F_SETFD(FdFlag::empty())).expect("inherit resolver fd");
+        for (full, narrow, access) in [
+            (false, false, BindAccess::ReadOnly),
+            (false, true, BindAccess::ReadOnly),
+            (true, false, BindAccess::ReadOnly),
+            (true, true, BindAccess::ReadOnly),
+            (true, false, BindAccess::ReadWrite),
+            (true, true, BindAccess::ReadWrite),
+        ] {
+            let mut grants = Vec::new();
+            if full {
+                grants.push(ResolvedBindMount {
+                    source: source.clone(),
+                    destination: PathBuf::from("/etc"),
+                    access,
+                    executable: false,
+                });
+            }
+            if narrow {
+                grants.push(ResolvedBindMount {
+                    source: override_source.clone(),
+                    destination: PathBuf::from("/etc/hosts"),
+                    access: BindAccess::ReadOnly,
+                    executable: false,
+                });
+            }
+            let mut args = Vec::new();
+            push_pair(&mut args, "--tmpfs", "/etc");
+            // Explicit executable dependencies, not an implicit baseline.
+            push_triplet(&mut args, "--ro-bind", "/usr", "/usr");
+            for (target, destination) in [
+                ("usr/bin", "/bin"),
+                ("usr/lib", "/lib"),
+                ("usr/lib", "/lib64"),
+            ] {
+                push_triplet(&mut args, "--symlink", target, destination);
+            }
+            BubblewrapRuntimeBackend::append_mounts(&mut args, &grants, &[], true)
+                .expect("private grants");
+            BubblewrapRuntimeBackend::append_private_resolver(
+                &mut args,
+                &grants,
+                resolver.as_raw_fd(),
+            );
+            let mut script = String::from(
+                "test \"$(cat /etc/resolv.conf)\" = 'nameserver 10.0.2.3' && test ! -e /etc/passwd",
+            );
+            if full || narrow {
+                script.push_str(if narrow {
+                    " && test \"$(cat /etc/hosts)\" = override"
+                } else {
+                    " && test \"$(cat /etc/hosts)\" = granted"
+                });
+            } else {
+                script.push_str(" && test ! -e /etc/hosts");
+            }
+            if full {
+                script.push_str(" && test \"$(readlink /etc/alias)\" = hosts");
+                script.push_str(if access == BindAccess::ReadWrite && !narrow {
+                    " && printf writable > /etc/hosts"
+                } else {
+                    " && ! (printf denied > /etc/hosts)"
+                });
+            }
+            resolver.rewind().expect("rewind resolver data");
+            let output = std::process::Command::new(BUBBLEWRAP_EXECUTABLE)
+                .args(&args)
+                .args(["--", "/usr/bin/sh", "-c", &script])
+                .output()
+                .expect("run Bubblewrap");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                std::fs::read(&host_resolver).expect("host resolver"),
+                b"host resolver"
+            );
+            assert_eq!(
+                std::fs::read_link(source.join("resolv.conf")).expect("resolver link"),
+                host_resolver
+            );
+            std::fs::write(source.join("hosts"), b"granted").expect("reset writable fixture");
+        }
+    }
+
+    #[test]
     fn host_network_retains_namespace_and_adds_resolver_mounts() {
         let launch = launch(RuntimeKind::Bubblewrap, NetworkMode::Host);
         let prepared = BubblewrapRuntimeBackend
@@ -1042,11 +1222,11 @@ mod tests {
     #[test]
     fn support_mounts_cannot_target_protected_or_unnormalized_paths() {
         let mut protected = launch(RuntimeKind::Bubblewrap, NetworkMode::None);
-        protected.workspace.support_mounts[0].destination = PathBuf::from("/etc/runroom-support");
+        protected.workspace.support_mounts[0].destination = PathBuf::from("/proc/runroom-support");
         assert_eq!(
             BubblewrapRuntimeBackend.prepare(&protected),
             Err(RuntimeError::ProtectedDestination(PathBuf::from(
-                "/etc/runroom-support"
+                "/proc/runroom-support"
             )))
         );
         assert!(matches!(

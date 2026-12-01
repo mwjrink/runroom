@@ -1,5 +1,6 @@
 //! Concrete host daemon role and daemon-only request context.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
@@ -25,14 +26,16 @@ use tracing::{debug, warn};
 use crate::backend::{
     DockerComposeBackend, GitWorkspaceBackend, GitWorkspaceError, HerdrActivityState, HerdrError,
     HerdrPane, NativeHerdrBackend, SERVICE_TIMEOUT, ScopeAttachment, ScopeBackend, ScopeHandle,
-    ServiceError, ServiceInvocation, SystemdScopeBackend, SystemdScopeError, WorkspaceBackend,
+    ScopeState, ServiceError, ServiceInvocation, SystemdScopeBackend, SystemdScopeError,
+    WorkspaceBackend,
 };
 use crate::environment::{PROJECT_ENV_KEYS, ProjectEnvironment};
+use crate::harness::HarnessAdapterKind;
 use crate::model::{
-    ActivityState, ActivityUpdate, AgentSession, CanonicalProject, HerdrContext, InstanceId,
-    InstanceRecord, InstanceState, LauncherContinuation, PreparedLaunch, ProcessId, ProjectId,
-    ResolvedWorkspace, ResourceLimits, ServiceAction, ServiceConfiguration, ServiceResult,
-    SessionAgent, StopMode, UserId, WorkspaceSelection,
+    ActivityState, ActivityUpdate, CanonicalProject, ForegroundCommand, FreezerState, HerdrContext,
+    InstanceId, InstanceRecord, InstanceState, LauncherContinuation, PreparedLaunch, ProcessId,
+    ProjectId, ResolvedWorkspace, ResourceLimits, ServiceAction, ServiceConfiguration,
+    ServiceResult, StopMode, UserId, WorkspaceSelection,
 };
 use crate::protocol::{
     APP_VERSION, ControlError, ControlOperation, ControlResponse, ControlResult,
@@ -150,6 +153,8 @@ struct WorkerContext {
     state: Arc<Mutex<DaemonState>>,
     herdr_router: HerdrRouter,
     resource_ceiling: ResourceLimits,
+    rpc: Arc<super::rpc::RpcManager>,
+    socket_path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +244,7 @@ impl Daemon {
             }
         }
         drop(sender);
+        context.rpc.shutdown();
         for worker in workers {
             let _ = worker.join();
         }
@@ -282,7 +288,7 @@ fn initialize_worker_context(
         .map_err(io::Error::other)?;
     let managed = scope_backend.list_managed().map_err(io::Error::other)?;
     let orphans = registry.reconcile(&managed, |handle| {
-        scope_backend.inspect(handle).map_err(io::Error::other)
+        inspect_scope(&scope_backend, handle).map_err(io::Error::other)
     })?;
     let orphan_count = orphans.len();
     for orphan in orphans {
@@ -292,6 +298,8 @@ fn initialize_worker_context(
     }
     debug!(orphan_count, "reconciled daemon instance registry");
     Ok(WorkerContext {
+        rpc: Arc::new(super::rpc::RpcManager::new()),
+        socket_path: config.socket_path.clone(),
         workspace_backend: Arc::new(GitWorkspaceBackend::new(&config.workspace_root)),
         scope_backend: Arc::new(scope_backend),
         workspace_gate: Arc::new(Mutex::new(())),
@@ -479,7 +487,7 @@ fn read_activity_report(stream: &mut UnixStream) -> io::Result<ActivityUpdate> {
         ));
     }
     if let Some(session) = &body.session {
-        crate::transport::validate_session(session)
+        crate::transport::validate_harness_metadata(session)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     }
     Ok(ActivityUpdate {
@@ -493,7 +501,7 @@ fn read_activity_report(stream: &mut UnixStream) -> io::Result<ActivityUpdate> {
 #[serde(deny_unknown_fields)]
 struct ActivityBody {
     message: Option<String>,
-    session: Option<AgentSession>,
+    session: Option<serde_json::Value>,
 }
 
 fn next_activity_sequence() -> u64 {
@@ -531,6 +539,34 @@ fn handle_connection(mut stream: UnixStream, context: &WorkerContext) -> io::Res
         .scope_backend
         .resolve_process(caller.process)
         .map_err(io::Error::other)?;
+    if let ControlOperation::Rpc(rpc) = request.operation {
+        if matches!(rpc, crate::protocol::RpcRequest::Start { .. }) {
+            let context = context.clone();
+            thread::Builder::new()
+                .name("rpc-launch".to_owned())
+                .spawn(move || {
+                    if let Err(error) = handle_rpc_connection(
+                        stream,
+                        request_id,
+                        rpc,
+                        caller,
+                        caller_instance.as_ref(),
+                        &context,
+                    ) {
+                        warn!(%error, "RPC launch connection failed");
+                    }
+                })?;
+            return Ok(());
+        }
+        return handle_rpc_connection(
+            stream,
+            request_id,
+            rpc,
+            caller,
+            caller_instance.as_ref(),
+            context,
+        );
+    }
     let result = dispatch(request.operation, caller, caller_instance.as_ref(), context);
     debug!(
         request_id,
@@ -543,11 +579,14 @@ fn handle_connection(mut stream: UnixStream, context: &WorkerContext) -> io::Res
 
 fn operation_name(operation: &ControlOperation) -> &'static str {
     match operation {
+        ControlOperation::Rpc(_) => "rpc",
         ControlOperation::PrepareLaunch(_) => "prepare_launch",
         ControlOperation::ResumeLaunch { .. } => "resume_launch",
         ControlOperation::ListInstances { .. } => "list_instances",
         ControlOperation::GetInstance { .. } => "get_instance",
         ControlOperation::StopInstance { .. } => "stop_instance",
+        ControlOperation::FreezeInstance { .. } => "freeze_instance",
+        ControlOperation::ThawInstance { .. } => "thaw_instance",
         ControlOperation::RetireWorkspace { .. } => "retire_workspace",
         ControlOperation::RepairWorkspaceMetadata { .. } => "repair_workspace_metadata",
         ControlOperation::ManageServices { .. } => "manage_services",
@@ -692,13 +731,10 @@ fn validate_prepare_identity(
             "current-terminal launch cannot carry Herdr routing inputs",
         ));
     }
-    if !request.no_multiplex
-        && request.workspace.workspace == WorkspaceSelection::Here
-        && request.continuation_token.is_none()
-    {
+    if !request.no_multiplex && request.continuation_token.is_none() {
         if request.herdr.is_some() {
             return Err(permission_denied(
-                "initial directory launch cannot carry pane identity",
+                "initial new-tab launch cannot carry pane identity",
             ));
         }
         return Ok(ValidatedPrepareIdentity {
@@ -707,9 +743,6 @@ fn validate_prepare_identity(
         });
     }
     let Some(context) = request.herdr.as_ref() else {
-        if !request.no_multiplex && request.profile == "pi" {
-            return Err(permission_denied("Pi launch requires Herdr identity"));
-        }
         return Ok(ValidatedPrepareIdentity {
             herdr: None,
             pane: None,
@@ -740,7 +773,6 @@ fn launcher_continuation_command(
     executable: &Path,
     socket: &Path,
     token: &str,
-    no_worktree: bool,
 ) -> Result<String, ControlError> {
     if !executable.is_absolute() || !socket.is_absolute() || token.len() != 64 {
         return Err(permission_denied("invalid launcher continuation inputs"));
@@ -753,13 +785,9 @@ fn launcher_continuation_command(
         code: "launcher_unavailable".to_owned(),
         message: "Runroom control socket path is not UTF-8".to_owned(),
     })?;
-    Ok(shell_words::join(
-        [
-            executable, "launcher", "--socket", socket, "--resume", token,
-        ]
-        .into_iter()
-        .chain(no_worktree.then_some("--no-worktree")),
-    ))
+    Ok(shell_words::join([
+        executable, "launcher", "--socket", socket, "--resume", token,
+    ]))
 }
 
 fn route_prepare_launch(
@@ -773,94 +801,46 @@ fn route_prepare_launch(
     if request.no_multiplex {
         return Ok(None);
     }
-    if workspace.selection == WorkspaceSelection::Here {
-        if let Some(token) = request.continuation_token.as_deref() {
-            let context = request.herdr.as_ref().ok_or_else(|| {
-                permission_denied("directory continuation requires Herdr identity")
-            })?;
-            if context.session_name.is_some() || identity.pane.is_none() {
-                return Err(permission_denied(
-                    "directory continuation requires the default session",
-                ));
-            }
-            request.limits =
-                consume_continuation(state, token, context, &project.id, &workspace.path)?;
-            return Ok(None);
-        }
-        if request.continuation.is_none() {
+    if let Some(token) = request.continuation_token.as_deref() {
+        let context = request
+            .herdr
+            .as_ref()
+            .ok_or_else(|| permission_denied("launcher continuation requires Herdr identity"))?;
+        if context.session_name.is_some() || identity.pane.is_none() {
             return Err(permission_denied(
-                "directory launch requires continuation inputs",
+                "launcher continuation requires the default session",
             ));
         }
-        let herdr = herdr_router.backend(&HerdrContext {
-            session_name: None,
-            workspace_id: None,
-            pane_id: None,
-        })?;
-        let label = prepare_workspace_label(project, workspace);
-        let tab = herdr
-            .create_default_launch_tab(&workspace.path, &label)
-            .map_err(|error| herdr_control_error(&error))?;
-        let target_pane = HerdrPane {
-            pane_id: tab.pane,
-            workspace_id: tab.workspace,
-            tab_id: tab.tab,
-            host_cwd: workspace.path.clone(),
-        };
-        return redirect_launch(
-            request,
-            project,
-            workspace,
-            &herdr,
-            &target_pane,
-            None,
-            state,
-        );
-    }
-    let (Some(herdr), Some(source_pane), Some(source_context)) = (
-        identity.herdr.as_ref(),
-        identity.pane.as_ref(),
-        request.herdr.as_ref(),
-    ) else {
-        return Ok(None);
-    };
-    let label = prepare_workspace_label(project, workspace);
-    let opened = herdr
-        .open_worktree(&project.primary_checkout, &workspace.path, &label)
-        .map_err(|error| herdr_control_error(&error))?;
-    if opened.workspace_id == source_pane.workspace_id {
-        if let Some(token) = request.continuation_token.as_deref() {
-            request.limits =
-                consume_continuation(state, token, source_context, &project.id, &workspace.path)?;
-        }
+        request.limits = consume_continuation(state, token, context, &project.id, &workspace.path)?;
         return Ok(None);
     }
-    if request.continuation_token.is_some() {
+    if request.continuation.is_none() {
         return Err(permission_denied(
-            "launcher continuation reached the wrong Herdr workspace",
+            "new-tab launch requires continuation inputs",
         ));
     }
-    let target_pane = if opened.already_open {
-        let tab = herdr
-            .create_launch_tab(&opened.workspace_id, &workspace.path, &label)
-            .map_err(|error| herdr_control_error(&error))?;
-        HerdrPane {
-            pane_id: tab.pane,
-            workspace_id: tab.workspace,
-            tab_id: tab.tab,
-            host_cwd: workspace.path.clone(),
-        }
-    } else {
-        opened.root_pane
+    let herdr = herdr_router.backend(&HerdrContext {
+        session_name: None,
+        workspace_id: None,
+        pane_id: None,
+    })?;
+    let label = prepare_workspace_label(project, workspace);
+    let tab = herdr
+        .create_default_launch_tab(&workspace.path, &label)
+        .map_err(|error| herdr_control_error(&error))?;
+    let target_pane = HerdrPane {
+        pane_id: tab.pane,
+        workspace_id: tab.workspace,
+        tab_id: tab.tab,
+        host_cwd: workspace.path.clone(),
     };
-    let session_name = source_context.session_name.clone();
     redirect_launch(
         request,
         project,
         workspace,
-        herdr,
+        &herdr,
         &target_pane,
-        session_name,
+        None,
         state,
     )
 }
@@ -909,12 +889,7 @@ fn redirect_launch(
         code: "launcher_unavailable".to_owned(),
         message: format!("cannot resolve Runroom executable: {error}"),
     })?;
-    let command = launcher_continuation_command(
-        &executable,
-        &socket,
-        &token,
-        workspace.selection == WorkspaceSelection::Here,
-    )?;
+    let command = launcher_continuation_command(&executable, &socket, &token)?;
     if let Err(error) = herdr.start_launcher_continuation(&target_pane.pane_id, &command) {
         if let Ok(mut daemon_state) = state.lock() {
             daemon_state.continuations.remove(&token);
@@ -967,12 +942,11 @@ fn dispatch(
         reconcile_instances(state, scope_backend)?;
     }
     match operation {
+        ControlOperation::Rpc(_) => Err(permission_denied(
+            "RPC requires its authenticated transport handler",
+        )),
         ControlOperation::PrepareLaunch(request) => {
-            if caller_instance.is_some() {
-                return Err(permission_denied(
-                    "managed instances cannot prepare another launch",
-                ));
-            }
+            require_host(caller_instance)?;
             prepare_launch(request, caller, context)
         }
         ControlOperation::ResumeLaunch {
@@ -1001,6 +975,14 @@ fn dispatch(
         ControlOperation::StopInstance { id, mode } => {
             authorize_instance(caller_instance, &id)?;
             stop_instance(&id, mode, scope_backend, state)
+        }
+        ControlOperation::FreezeInstance { id } => {
+            authorize_instance(caller_instance, &id)?;
+            change_instance_freezer(&id, FreezerState::Frozen, scope_backend, state)
+        }
+        ControlOperation::ThawInstance { id } => {
+            authorize_instance(caller_instance, &id)?;
+            change_instance_freezer(&id, FreezerState::Thawed, scope_backend, state)
         }
         ControlOperation::RetireWorkspace {
             current_directory,
@@ -1083,6 +1065,11 @@ fn prepare_launch(
             "launcher continuation requires verified Herdr identity",
         ));
     }
+    let initial_resume = if request.herdr.is_some() {
+        harness_relaunch_argv(&request.replay_arguments, None)?
+    } else {
+        None
+    };
     let instance_id = new_instance_id(caller.process);
     let handle = scope_backend
         .attach(scope_attachment(
@@ -1092,6 +1079,13 @@ fn prepare_launch(
             &workspace.path,
         ))
         .map_err(|error| scope_control_error(&error))?;
+    let freezer_state = match scope_backend.inspect_freezer(&handle) {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = scope_backend.stop(&handle, StopMode::Force);
+            return Err(scope_control_error(&error));
+        }
+    };
     let timestamp = now_ms();
     let record = InstanceRecord {
         id: instance_id.clone(),
@@ -1103,6 +1097,7 @@ fn prepare_launch(
         limits: request.limits,
         leader: caller.process,
         state: InstanceState::Running,
+        freezer_state,
         activity: None,
         herdr: request.herdr,
         created_at_ms: timestamp,
@@ -1110,11 +1105,23 @@ fn prepare_launch(
     };
     if let Err(error) = lock_state(state)?
         .registry
-        .insert(record)
+        .insert(record.clone())
         .map_err(|error| state_error(&error))
     {
         let _ = scope_backend.stop(&handle, StopMode::Force);
         return Err(error);
+    }
+    if record.herdr.is_some()
+        && let Err(error) = publish_herdr_activity(
+            &record,
+            ActivityState::Working,
+            None,
+            initial_resume.as_deref(),
+            herdr_router,
+        )
+    {
+        warn!(instance = %instance_id.0, code = %error.code, message = %error.message,
+            "initial Herdr activity publication failed");
     }
     Ok(ControlResult::LaunchPrepared(PreparedLaunch {
         instance_id,
@@ -1181,6 +1188,103 @@ fn stop_instance(
         .expect("record exists after lookup");
     Ok(ControlResult::InstanceStopped(stopped))
 }
+
+fn running_freezer_instance<'a>(
+    registry: &'a InstanceRegistry,
+    id: &InstanceId,
+) -> Result<&'a InstanceRecord, ControlError> {
+    let record = registry.get(id).ok_or_else(|| ControlError {
+        code: "instance_not_found".to_owned(),
+        message: format!("instance {} does not exist", id.0),
+    })?;
+    if record.state != InstanceState::Running {
+        return Err(ControlError {
+            code: "instance_not_running".to_owned(),
+            message: format!(
+                "instance {} cannot be frozen or thawed while {:?}",
+                id.0, record.state
+            ),
+        });
+    }
+    Ok(record)
+}
+
+fn change_instance_freezer(
+    id: &InstanceId,
+    target: FreezerState,
+    scope_backend: &SystemdScopeBackend,
+    state: &Arc<Mutex<DaemonState>>,
+) -> Result<ControlResult, ControlError> {
+    let handle = {
+        let state = lock_state(state)?;
+        let existing = running_freezer_instance(&state.registry, id)?;
+        ScopeHandle(existing.scope_handle.clone())
+    };
+    let observation =
+        inspect_scope(scope_backend, &handle).map_err(|error| scope_control_error(&error))?;
+    {
+        let mut state = lock_state(state)?;
+        state
+            .registry
+            .observe_scope(id, observation)
+            .map_err(|error| state_error(&error))?;
+        running_freezer_instance(&state.registry, id)?;
+    }
+    // A slow freezer must not block activity updates or controls for other rooms.
+    // Concurrent controls are detected by the authoritative observation below.
+    let requested = if target == FreezerState::Frozen {
+        scope_backend.freeze(&handle)
+    } else {
+        scope_backend.thaw(&handle)
+    };
+    let observed = inspect_scope(scope_backend, &handle);
+    let mut state = lock_state(state)?;
+    if let Err(error) = requested {
+        if let Ok(observation) = observed
+            && let Err(persist_error) = state.registry.observe_scope(id, observation)
+        {
+            warn!(instance = %id.0, error = %persist_error,
+                "could not persist observed state after freezer operation failed");
+        }
+        return Err(scope_control_error(&error));
+    }
+    let observation = observed.map_err(|error| scope_control_error(&error))?;
+    let record = state
+        .registry
+        .observe_scope(id, observation)
+        .map_err(|error| state_error(&error))?
+        .expect("record exists while daemon state is locked");
+    if record.state != InstanceState::Running || record.freezer_state != target {
+        return Err(ControlError {
+            code: "freezer_state_changed".to_owned(),
+            message: format!(
+                "instance {} changed state before completion: {:?}, {}",
+                id.0,
+                record.state,
+                record.freezer_state.as_str()
+            ),
+        });
+    }
+    Ok(if target == FreezerState::Frozen {
+        ControlResult::InstanceFrozen(record)
+    } else {
+        ControlResult::InstanceThawed(record)
+    })
+}
+
+fn inspect_scope(
+    scope_backend: &SystemdScopeBackend,
+    handle: &ScopeHandle,
+) -> Result<(ScopeState, FreezerState), SystemdScopeError> {
+    let state = scope_backend.inspect(handle)?;
+    let freezer_state = if matches!(state, ScopeState::Inactive | ScopeState::Failed) {
+        FreezerState::Thawed
+    } else {
+        scope_backend.inspect_freezer(handle)?
+    };
+    Ok((state, freezer_state))
+}
+
 fn manage_services(
     current_directory: &Path,
     action: ServiceAction,
@@ -1331,7 +1435,7 @@ fn reconcile_instances(
     state
         .registry
         .reconcile(&managed, |handle| {
-            scope_backend.inspect(handle).map_err(io::Error::other)
+            inspect_scope(scope_backend, handle).map_err(io::Error::other)
         })
         .map_err(|error| state_error(&error))?;
     Ok(())
@@ -1416,129 +1520,132 @@ fn publish_instance_activity(
     state: &Arc<Mutex<DaemonState>>,
     herdr_router: &HerdrRouter,
 ) -> Result<(), ControlError> {
-    let existing = lock_state(state)?
-        .registry
-        .get(id)
-        .cloned()
-        .ok_or_else(|| permission_denied("caller scope is not present in the instance registry"))?;
-    let (herdr, pane) = verify_instance_pane(&existing, herdr_router)?;
-    let resume_argv = activity
-        .session
-        .as_ref()
-        .map(|session| session_resume_argv(&existing.replay_arguments, session))
-        .transpose()?
-        .flatten();
-    lock_state(state)?
-        .registry
-        .update(id, |record| {
-            let mut update = activity.clone();
-            if update.session.is_none() {
-                update.session = record
-                    .activity
-                    .as_ref()
-                    .and_then(|previous| previous.session.clone());
-            }
-            record.activity = Some(update);
-            record.updated_at_ms = now_ms();
-        })
-        .map_err(|error| state_error(&error))?;
+    let (record, resume_argv) = {
+        let mut daemon_state = lock_state(state)?;
+        let existing = daemon_state.registry.get(id).ok_or_else(|| {
+            permission_denied("caller scope is not present in the instance registry")
+        })?;
+        let mut update = activity.clone();
+        if update.session.is_none() {
+            update.session = existing
+                .activity
+                .as_ref()
+                .and_then(|previous| previous.session.clone());
+        }
+        let resume_argv = if existing.herdr.is_some() {
+            harness_relaunch_argv(&existing.replay_arguments, update.session.as_ref())?
+        } else {
+            validate_local_harness_metadata(&existing.replay_arguments, update.session.as_ref())?;
+            None
+        };
+        let record = daemon_state
+            .registry
+            .update(id, |record| {
+                record.activity = Some(update);
+                record.updated_at_ms = now_ms();
+            })
+            .map_err(|error| state_error(&error))?
+            .ok_or_else(|| {
+                permission_denied("caller scope is not present in the instance registry")
+            })?;
+        (record, resume_argv)
+    };
+    if record.herdr.is_some()
+        && let Err(error) = publish_herdr_activity(
+            &record,
+            activity.state,
+            activity.message.as_deref(),
+            resume_argv.as_deref(),
+            herdr_router,
+        )
+    {
+        // The local update is durable; publication failure must not reject its ACK.
+        warn!(instance = %id.0, code = %error.code, message = %error.message,
+            "Herdr activity publication failed after local activity was persisted");
+    }
+    Ok(())
+}
+
+fn publish_herdr_activity(
+    record: &InstanceRecord,
+    state: ActivityState,
+    message: Option<&str>,
+    resume_argv: Option<&[String]>,
+    herdr_router: &HerdrRouter,
+) -> Result<(), ControlError> {
+    let (herdr, pane) = verify_instance_pane(record, herdr_router)?;
     herdr
         .publish_activity(
             &pane.pane_id,
-            &existing.agent_label,
-            activity_state(activity.state),
-            activity.message.as_deref(),
+            &record.agent_label,
+            activity_state(state),
+            message,
             next_activity_sequence(),
-            resume_argv.as_deref(),
+            resume_argv,
         )
         .map_err(|error| herdr_control_error(&error))
 }
 
-/// Rewrites only the trusted foreground command; sandbox reports supply a reference,
-/// never a profile, socket, outer argument, or host executable.
-fn session_resume_argv(
+/// Reports can change only adapter-approved inner arguments, never the executable
+/// or the frozen launcher policy. Even stateless commands relaunch through Runroom.
+fn harness_relaunch_argv(
     replay_arguments: &[String],
-    session: &AgentSession,
+    metadata: Option<&serde_json::Value>,
 ) -> Result<Option<Vec<String>>, ControlError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    if let Some(metadata) = metadata {
+        crate::transport::validate_harness_metadata(metadata)
+            .map_err(|error| replay_error(error.to_string()))?;
+    }
     if replay_arguments.is_empty() {
         return Ok(None);
     }
-    crate::transport::validate_session(session).map_err(|error| replay_error(error.to_string()))?;
-    let command_index = replay_arguments
-        .iter()
-        .position(|argument| argument == "--command")
-        .ok_or_else(|| replay_error("saved launcher arguments have no foreground command"))?;
-    let command = replay_arguments
-        .get(command_index + 1)
-        .ok_or_else(|| replay_error("saved foreground command has no value"))?;
-    let mut foreground = shell_words::split(command)
-        .map_err(|error| replay_error(format!("cannot parse saved foreground command: {error}")))?;
-    let provider = match session.agent {
-        SessionAgent::Pi => "pi",
-        SessionAgent::Omp => "omp",
-    };
-    if foreground
-        .first()
-        .and_then(|executable| Path::new(executable).file_name())
-        .and_then(|name| name.to_str())
-        != Some(provider)
-    {
-        return Err(permission_denied(
-            "reported session provider does not match the trusted foreground executable",
-        ));
-    }
-    let mut index = 1;
-    let mut separator = None;
-    while index < foreground.len() {
-        let argument = &foreground[index];
-        let flag = argument
+    crate::transport::validate_replay_arguments(replay_arguments)
+        .map_err(|error| replay_error(error.to_string()))?;
+    let (command_index, inline, adapter) = replay_command_options(replay_arguments)?;
+    let saved_command = &replay_arguments[command_index];
+    let command = if inline {
+        saved_command
             .split_once('=')
-            .map_or(argument.as_str(), |(flag, _)| flag);
-        let has_inline_value = flag.len() != argument.len();
-        let session_value = matches!(flag, "--session" | "--fork")
-            || (session.agent == SessionAgent::Pi && flag == "--session-id")
-            || (session.agent == SessionAgent::Omp && matches!(flag, "--resume" | "-r"));
-        if session_value {
-            let remove_value = !has_inline_value
-                && foreground.get(index + 1).is_some_and(|value| {
-                    session.agent == SessionAgent::Pi
-                        || (!value.is_empty() && !value.starts_with('-'))
-                });
-            foreground.remove(index);
-            if remove_value {
-                foreground.remove(index);
-            }
-        } else if matches!(
-            flag,
-            "--resume" | "-r" | "--continue" | "-c" | "--no-session"
-        ) {
-            foreground.remove(index);
-        } else if argument == "--" {
-            separator = Some(index);
-            break;
+            .expect("scanned inline option")
+            .1
+    } else {
+        saved_command.as_str()
+    };
+    let mut words = shell_words::split(command)
+        .map_err(|error| replay_error(format!("cannot parse saved foreground command: {error}")))?
+        .into_iter();
+    let executable = words
+        .next()
+        .filter(|word| !word.is_empty())
+        .ok_or_else(|| replay_error("saved foreground command is empty"))?;
+    let foreground = ForegroundCommand {
+        executable: executable.into(),
+        arguments: words.map(Into::into).collect(),
+    };
+    let relaunch = crate::harness::select(adapter, &foreground)
+        .relaunch_command(&foreground, metadata)
+        .map_err(|error| replay_error(error.to_string()))?;
+    let mut replay = Cow::Borrowed(replay_arguments);
+    if relaunch.as_ref() != &foreground {
+        let command = std::iter::once(relaunch.executable.as_os_str())
+            .chain(relaunch.arguments.iter().map(std::ffi::OsString::as_os_str))
+            .map(|word| {
+                word.to_str()
+                    .ok_or_else(|| replay_error("relaunch command is not UTF-8"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let command = shell_words::join(command);
+        replay.to_mut()[command_index] = if inline {
+            let flag = saved_command
+                .split_once('=')
+                .expect("scanned inline option")
+                .0;
+            format!("{flag}={command}")
         } else {
-            // Values of configured flags can themselves look like session flags.
-            index += if !has_inline_value && foreground_value_flag(flag, session.agent) {
-                2
-            } else {
-                1
-            };
-        }
+            command
+        };
     }
-    // Add options before a positional separator so provider parsers consume them.
-    let insert = separator.unwrap_or(foreground.len());
-    match session.agent {
-        SessionAgent::Pi => {
-            foreground.insert(insert, "--session".to_owned());
-            foreground.insert(insert + 1, session.reference.clone());
-        }
-        SessionAgent::Omp => {
-            foreground.insert(insert, format!("--resume={}", session.reference));
-        }
-    }
-    let mut replay = replay_arguments.to_vec();
-    replay[command_index + 1] = shell_words::join(&foreground);
     crate::transport::validate_replay_arguments(&replay)
         .map_err(|error| replay_error(error.to_string()))?;
     let json = serde_json::to_vec(&replay).map_err(|error| replay_error(error.to_string()))?;
@@ -1548,7 +1655,7 @@ fn session_resume_argv(
         .ok_or_else(|| replay_error("replay payload is too large"))?;
     if "runroom".len() + "--restore-args".len() + encoded_len > 8192 {
         return Err(replay_error(
-            "Herdr replay exceeds its 8192-byte argv limit; shorten the command, session path, or CLI mounts",
+            "Herdr replay exceeds its 8192-byte argv limit; shorten the command, metadata, or CLI mounts",
         ));
     }
     let mut encoded = String::with_capacity(encoded_len);
@@ -1570,64 +1677,117 @@ fn replay_error(message: impl Into<String>) -> ControlError {
     }
 }
 
-fn foreground_value_flag(flag: &str, agent: SessionAgent) -> bool {
-    if matches!(
-        flag,
-        "--provider"
-            | "--model"
-            | "--api-key"
-            | "--system-prompt"
-            | "--append-system-prompt"
-            | "--mode"
-            | "--thinking"
-            | "--session-dir"
-            | "--models"
-            | "--tools"
-            | "--export"
-            | "--extension"
-            | "-e"
-    ) {
-        return true;
-    }
-    match agent {
-        SessionAgent::Pi => matches!(
+/// Advance by option arity, not token spelling: a value may look like an option.
+fn replay_command_options(
+    arguments: &[String],
+) -> Result<(usize, bool, HarnessAdapterKind), ControlError> {
+    let mut command = None;
+    let mut adapter = HarnessAdapterKind::Auto;
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        let (flag, inline_value) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(flag, value)| {
+                (flag, Some(value))
+            });
+        if matches!(
             flag,
-            "--name"
-                | "-n"
-                | "-t"
-                | "--exclude-tools"
-                | "-xt"
-                | "--skill"
-                | "--prompt-template"
-                | "--theme"
-                | "--use-theme"
-                | "--tui-mode"
-        ),
-        SessionAgent::Omp => matches!(
+            "--new-tab" | "--verbose" | "-v" | "--rpc" | "--no-rpc"
+        ) {
+            if inline_value.is_some() {
+                return Err(replay_error("saved boolean option has an unexpected value"));
+            }
+            index += 1;
+            continue;
+        }
+        if !matches!(
             flag,
-            "--cwd"
-                | "--config"
-                | "--add-dir"
+            "--socket"
+                | "--socket-bytes"
+                | "--worktree"
                 | "--profile"
-                | "--alias"
-                | "--smol"
-                | "--slow"
-                | "--goal"
-                | "--plan"
-                | "--prewalk-into"
-                | "--plan-yolo-into"
-                | "--max-time"
-                | "--service-tier"
-                | "--system-prompt-template"
-                | "--provider-session-id"
-                | "--prompt-cache-key"
-                | "--hook"
-                | "--trusted-extension"
-                | "--plugin-dir"
-                | "--skills"
-                | "--approval-mode"
-        ),
+                | "--herdr-agent"
+                | "--harness-adapter"
+                | "--workspace-directory"
+                | "--network"
+                | "--publish"
+                | "--cpu-cores"
+                | "--cpu-count"
+                | "--read-only"
+                | "--ro"
+                | "--mount"
+                | "-m"
+                | "--command"
+                | "-c"
+                | "--config-hash"
+                | "--resume"
+                | "--continuation-token"
+        ) {
+            return Err(replay_error(format!(
+                "unsupported saved launcher option: {flag}"
+            )));
+        }
+        let value_index = if inline_value.is_some() {
+            index
+        } else {
+            index + 1
+        };
+        let value = inline_value
+            .or_else(|| arguments.get(value_index).map(String::as_str))
+            .ok_or_else(|| replay_error(format!("saved launcher option {flag} has no value")))?;
+        if matches!(flag, "--command" | "-c") {
+            if command
+                .replace((value_index, inline_value.is_some()))
+                .is_some()
+            {
+                return Err(replay_error(
+                    "saved launcher arguments contain multiple commands",
+                ));
+            }
+        } else if flag == "--harness-adapter" {
+            adapter = value.parse().map_err(|error: String| replay_error(error))?;
+        }
+        index += if inline_value.is_some() { 1 } else { 2 };
     }
+    let (index, inline) = command
+        .ok_or_else(|| replay_error("saved launcher arguments have no foreground command"))?;
+    Ok((index, inline, adapter))
+}
+
+fn validate_local_harness_metadata(
+    replay_arguments: &[String],
+    metadata: Option<&serde_json::Value>,
+) -> Result<(), ControlError> {
+    let Some(metadata) = metadata else {
+        return Ok(());
+    };
+    crate::transport::validate_harness_metadata(metadata)
+        .map_err(|error| replay_error(error.to_string()))?;
+    if replay_arguments.is_empty() {
+        return Ok(());
+    }
+    let (command_index, inline, adapter) = replay_command_options(replay_arguments)?;
+    let command = &replay_arguments[command_index];
+    let command = if inline {
+        command.split_once('=').expect("scanned inline option").1
+    } else {
+        command.as_str()
+    };
+    let mut words = shell_words::split(command)
+        .map_err(|error| replay_error(format!("cannot parse saved foreground command: {error}")))?
+        .into_iter();
+    let executable = words
+        .next()
+        .filter(|word| !word.is_empty())
+        .ok_or_else(|| replay_error("saved foreground command is empty"))?;
+    let foreground = ForegroundCommand {
+        executable: executable.into(),
+        arguments: Vec::new(),
+    };
+    crate::harness::select(adapter, &foreground)
+        .validate_metadata(metadata)
+        .map_err(|error| replay_error(error.to_string()))
 }
 
 const fn activity_state(state: ActivityState) -> HerdrActivityState {
@@ -1903,6 +2063,9 @@ fn scope_control_error(error: &SystemdScopeError) -> ControlError {
                 "scope_ownership_failed"
             }
             SystemdScopeError::CpuSelection(_) => "scope_limits_invalid",
+            SystemdScopeError::FreezerUnsupported(_) => "freezer_unsupported",
+            SystemdScopeError::FreezerTimeout { .. } => "freezer_timeout",
+            SystemdScopeError::FreezerInactive(_) => "instance_not_running",
             _ => "scope_backend_failed",
         }
         .to_owned(),
@@ -2072,6 +2235,115 @@ impl Drop for SocketCleanup {
     }
 }
 
+fn handle_rpc_connection(
+    mut stream: UnixStream,
+    request_id: u64,
+    request: crate::protocol::RpcRequest,
+    caller: LocalCaller,
+    caller_instance: Option<&InstanceId>,
+    context: &WorkerContext,
+) -> io::Result<()> {
+    use crate::protocol::{RpcRequest, RpcResult};
+    let mut attachment = None;
+    let result = (|| -> Result<RpcResult, ControlError> {
+        if !matches!(request, RpcRequest::Register { .. }) {
+            require_host(caller_instance)?;
+        }
+        match request {
+            RpcRequest::List => context
+                .rpc
+                .list()
+                .map(|sessions| RpcResult::Sessions { sessions })
+                .map_err(rpc_error),
+            RpcRequest::Attach { id } => {
+                let admitted = context.rpc.claim(&id).map_err(rpc_error)?;
+                let session = admitted.snapshot().map_err(rpc_error)?;
+                attachment = Some(admitted);
+                Ok(RpcResult::Session { session })
+            }
+            RpcRequest::Register {
+                id,
+                instance_id,
+                current_directory: _,
+                sandbox_directory,
+            } => {
+                let instance = InstanceId(instance_id.clone());
+                authorize_instance(caller_instance, &instance)?;
+                let record = lock_state(&context.state)?
+                    .registry
+                    .get(&instance)
+                    .cloned()
+                    .ok_or_else(|| {
+                        rpc_error(io::Error::other("RPC worker has no managed instance"))
+                    })?;
+                if record.leader != caller.process {
+                    return Err(permission_denied(
+                        "only the original RPC launcher can register",
+                    ));
+                }
+                context
+                    .rpc
+                    .register(
+                        &id,
+                        caller.process.0.get(),
+                        record.workspace.path,
+                        instance_id,
+                        sandbox_directory,
+                    )
+                    .map(|session| RpcResult::Session { session })
+                    .map_err(rpc_error)
+            }
+            RpcRequest::Start {
+                arguments,
+                environment,
+                current_directory,
+                profile,
+                adapter,
+            } => {
+                let id = format!("rpc-{}-{}", std::process::id(), next_activity_sequence());
+                let metadata = super::rpc::RpcSessionMetadata {
+                    id: id.clone(),
+                    current_directory: current_directory.clone(),
+                    profile,
+                    adapter,
+                };
+                let mut command = Command::new(env::current_exe().map_err(rpc_error)?);
+                command
+                    .arg("launcher")
+                    .args(arguments)
+                    .arg("--rpc-worker")
+                    .current_dir(current_directory)
+                    .env_clear()
+                    .envs(environment)
+                    .env("RUNROOM_RPC_SESSION_ID", &id)
+                    .env("RUNROOM_RPC_CONTROL_SOCKET", &context.socket_path);
+                context.rpc.start(metadata, command).map_err(rpc_error)?;
+                match context.rpc.wait_ready(&id, Duration::from_secs(20)) {
+                    Ok(session) => Ok(RpcResult::Session { session }),
+                    Err(error) => {
+                        let _ = context.rpc.stop(&id);
+                        Err(rpc_error(error))
+                    }
+                }
+            }
+        }
+    })()
+    .map(ControlResult::Rpc);
+    write_control_response(&mut stream, &ControlResponse { request_id, result })?;
+    if let Some(attachment) = attachment {
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        attachment.bridge(stream)?;
+    }
+    Ok(())
+}
+
+fn rpc_error(error: impl std::fmt::Display) -> ControlError {
+    ControlError {
+        code: "rpc_unavailable".to_owned(),
+        message: error.to_string(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2088,8 +2360,6 @@ mod tests {
             "private",
             "--cpu-cores",
             "2,4",
-            "--here",
-            "--no-worktree",
             "--mount",
             "/source@/destination:ro",
             "--command",
@@ -2113,105 +2383,304 @@ mod tests {
     }
 
     #[test]
-    fn session_replacement_retains_outer_policy_and_inner_configured_flags() {
-        for (agent, command, expected) in [
-            (
-                SessionAgent::Pi,
-                "/opt/bin/pi --model fast --session '/old session.json' --thinking high --continue",
-                vec![
-                    "/opt/bin/pi",
-                    "--model",
-                    "fast",
-                    "--thinking",
-                    "high",
-                    "--session",
-                    "/new session's file.json",
-                ],
-            ),
-            (
-                SessionAgent::Omp,
-                "/opt/bin/omp --model fast --resume=old --thinking high --resume --continue",
-                vec![
-                    "/opt/bin/omp",
-                    "--model",
-                    "fast",
-                    "--thinking",
-                    "high",
-                    "--resume=/new session's file.json",
-                ],
-            ),
-        ] {
-            let saved = saved_arguments(command);
-            let session = AgentSession {
-                agent,
-                reference: "/new session's file.json".to_owned(),
+    fn replay_accepts_worktree_and_rejects_legacy_selectors() {
+        let mut arguments = saved_arguments("pi");
+        arguments.extend(["--worktree".to_owned(), "topic".to_owned()]);
+        arguments.push("--new-tab".to_owned());
+        assert!(replay_command_options(&arguments).is_ok());
+        for selector in ["--here", "--name", "-n", "--no-worktree"] {
+            let mut arguments = saved_arguments("pi");
+            arguments.push(selector.to_owned());
+            if !matches!(selector, "--here" | "--no-worktree") {
+                arguments.push("topic".to_owned());
+            }
+            assert!(replay_command_options(&arguments).is_err());
+        }
+    }
+
+    struct ActivityFixture {
+        directory: PathBuf,
+        state: Arc<Mutex<DaemonState>>,
+        record: InstanceRecord,
+    }
+
+    impl ActivityFixture {
+        fn new(with_herdr: bool) -> Self {
+            let directory = env::temp_dir().join(format!(
+                "runroom-activity-{}-{}",
+                std::process::id(),
+                next_activity_sequence()
+            ));
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut registry = InstanceRegistry::load(directory.join("instances.json")).unwrap();
+            let id = format!("{:064x}", next_activity_sequence());
+            let record = InstanceRecord {
+                id: InstanceId(id.clone()),
+                scope_handle: format!("runroom-{id}.scope"),
+                workspace: ResolvedWorkspace {
+                    project: ProjectId("project".to_owned()),
+                    primary_checkout: PathBuf::from("/project"),
+                    selection: WorkspaceSelection::Primary,
+                    path: PathBuf::from("/project"),
+                    change_name: Some("main".to_owned()),
+                    origin: crate::model::WorkspaceOrigin::Primary,
+                    support_mounts: Vec::new(),
+                },
+                profile: "coding".to_owned(),
+                agent_label: "editor".to_owned(),
+                replay_arguments: saved_arguments("/opt/bin/editor --document old"),
+                limits: ResourceLimits::default(),
+                leader: ProcessId(NonZeroU32::new(1).unwrap()),
+                state: InstanceState::Running,
+                freezer_state: FreezerState::Thawed,
+                activity: None,
+                herdr: with_herdr.then(|| HerdrContext {
+                    session_name: None,
+                    workspace_id: Some("workspace".to_owned()),
+                    pane_id: Some("pane".to_owned()),
+                }),
+                created_at_ms: 1,
+                updated_at_ms: 1,
             };
-            let wrapper = session_resume_argv(&saved, &session).unwrap().unwrap();
-            assert!(!wrapper.iter().any(|value| value.contains('\'')));
-            let replay = decode_resume(&wrapper);
-            assert_eq!(&replay[..replay.len() - 1], &saved[..saved.len() - 1]);
-            assert_eq!(
-                shell_words::split(replay.last().unwrap()).unwrap(),
-                expected
-            );
-            let changed = AgentSession {
-                agent,
-                reference: "replacement-id".to_owned(),
-            };
-            let replacement =
-                decode_resume(&session_resume_argv(&replay, &changed).unwrap().unwrap());
-            let inner = shell_words::split(replacement.last().unwrap()).unwrap();
-            assert!(!inner.iter().any(|value| value.contains("/new session")));
-            assert!(inner.iter().any(|value| value.contains("replacement-id")));
+            registry.insert(record.clone()).unwrap();
+            Self {
+                directory,
+                state: Arc::new(Mutex::new(DaemonState {
+                    registry,
+                    continuations: HashMap::new(),
+                })),
+                record,
+            }
+        }
+
+        fn persisted_activity(&self) -> Option<ActivityUpdate> {
+            InstanceRegistry::load(self.directory.join("instances.json"))
+                .unwrap()
+                .get(&self.record.id)
+                .unwrap()
+                .activity
+                .clone()
+        }
+
+        fn herdr_server(
+            &self,
+            reports: usize,
+            reject_reports: bool,
+        ) -> (HerdrRouter, thread::JoinHandle<Vec<serde_json::Value>>) {
+            use std::io::{BufRead, BufReader};
+            let socket = self.directory.join("herdr.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let worker = thread::spawn(move || {
+                let mut publications = Vec::new();
+                for _ in 0..reports * 2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    configure_stream(&stream).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let mut response = serde_json::json!({"id": request["id"]});
+                    match request["method"].as_str().unwrap() {
+                        "pane.current" => {
+                            response["result"] = serde_json::json!({
+                                "type": "pane_current",
+                                "pane": {"pane_id": "pane", "workspace_id": "workspace",
+                                    "tab_id": "tab", "cwd": "/project"},
+                            });
+                        }
+                        "pane.report_agent" => {
+                            publications.push(request["params"].clone());
+                            if reject_reports {
+                                response["error"] = serde_json::json!({
+                                    "code": "report_failed", "message": "publication rejected",
+                                });
+                            } else {
+                                response["result"] = serde_json::json!({"type": "ok"});
+                            }
+                        }
+                        method => panic!("unexpected Herdr method: {method}"),
+                    }
+                    serde_json::to_writer(&mut stream, &response).unwrap();
+                    stream.write_all(b"\n").unwrap();
+                }
+                publications
+            });
+            (HerdrRouter::new(socket), worker)
+        }
+    }
+
+    impl Drop for ActivityFixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.directory).unwrap();
         }
     }
 
     #[test]
-    fn pi_boolean_resume_keeps_prompt_and_configured_flag_shaped_values() {
-        let session = AgentSession {
-            agent: SessionAgent::Pi,
-            reference: "/new.json".to_owned(),
+    fn activity_without_herdr_is_accepted_and_retains_metadata_on_state_only_updates() {
+        let fixture = ActivityFixture::new(false);
+        let router = HerdrRouter::new(fixture.directory.join("absent.sock"));
+        let metadata = serde_json::json!({"arguments": ["--document", "current"]});
+        let mut report = ActivityUpdate {
+            state: ActivityState::Working,
+            message: None,
+            session: Some(metadata.clone()),
         };
-        let saved = saved_arguments(
-            "pi --system-prompt --resume --resume 'keep this prompt' --session-id old --fork /old.json --session-dir /saved -- --resume",
+        publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router).unwrap();
+        report.state = ActivityState::Idle;
+        report.session = None;
+        publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router).unwrap();
+        let stored = fixture.persisted_activity().unwrap();
+        assert_eq!(stored.state, ActivityState::Idle);
+        assert_eq!(stored.session, Some(metadata));
+    }
+
+    #[test]
+    fn invalid_adapter_metadata_is_not_persisted_without_herdr() {
+        let fixture = ActivityFixture::new(false);
+        let router = HerdrRouter::new(fixture.directory.join("absent.sock"));
+        let report = ActivityUpdate {
+            state: ActivityState::Working,
+            message: None,
+            session: Some(serde_json::json!({"arguments": [], "executable": "sh"})),
+        };
+        assert!(
+            publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router)
+                .is_err()
         );
-        let replay = decode_resume(&session_resume_argv(&saved, &session).unwrap().unwrap());
+        assert_eq!(fixture.persisted_activity(), None);
+    }
+
+    #[test]
+    fn herdr_publication_failure_does_not_reject_durable_local_activity() {
+        let fixture = ActivityFixture::new(true);
+        let (router, worker) = fixture.herdr_server(1, true);
+        let report = ActivityUpdate {
+            state: ActivityState::Blocked,
+            message: Some("needs input".to_owned()),
+            session: Some(serde_json::json!({"arguments": ["--document", "current"]})),
+        };
+        publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router).unwrap();
+        let publications = worker.join().unwrap();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(fixture.persisted_activity(), Some(report));
+    }
+
+    #[test]
+    fn herdr_state_only_updates_publish_retained_metadata_relaunch() {
+        let fixture = ActivityFixture::new(true);
+        let (router, worker) = fixture.herdr_server(2, false);
+        let mut report = ActivityUpdate {
+            state: ActivityState::Working,
+            message: None,
+            session: Some(serde_json::json!({"arguments": ["--document", "current"]})),
+        };
+        publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router).unwrap();
+        report.state = ActivityState::Idle;
+        report.session = None;
+        publish_instance_activity(&fixture.record.id, &report, &fixture.state, &router).unwrap();
+        let publications = worker.join().unwrap();
+        assert_eq!(
+            publications[0]["resume_argv"],
+            publications[1]["resume_argv"]
+        );
+        let argv: Vec<String> =
+            serde_json::from_value(publications[1]["resume_argv"].clone()).unwrap();
+        let replay = decode_resume(&argv);
+        assert_eq!(
+            shell_words::split(replay.last().unwrap()).unwrap(),
+            ["/opt/bin/editor", "--document", "current"]
+        );
+    }
+
+    #[test]
+    fn stateless_relaunch_always_wraps_trusted_launcher_policy() {
+        let saved = saved_arguments("/opt/bin/editor --document 'existing file'");
+        let wrapper = harness_relaunch_argv(&saved, None).unwrap().unwrap();
+        assert_eq!(decode_resume(&wrapper), saved);
+        assert_eq!(harness_relaunch_argv(&[], None).unwrap(), None);
+        let huge = saved_arguments(&format!("editor {}", "x".repeat(5000)));
+        let error = harness_relaunch_argv(&huge, None).unwrap_err();
+        assert!(error.message.contains("8192-byte"));
+    }
+
+    #[test]
+    fn generic_metadata_changes_only_inner_arguments() {
+        let mut saved = saved_arguments("/opt/bin/editor --document old");
+        // These option-looking values must not be mistaken for option positions.
+        saved.splice(
+            0..0,
+            [
+                "--workspace-directory",
+                "--command",
+                "--read-only",
+                "--harness-adapter",
+            ]
+            .map(str::to_owned),
+        );
+        let metadata = serde_json::json!({
+            "arguments": ["--document", "new file", "--profile", "untrusted"],
+        });
+        let wrapper = harness_relaunch_argv(&saved, Some(&metadata))
+            .unwrap()
+            .unwrap();
+        let replay = decode_resume(&wrapper);
+        assert_eq!(&replay[..replay.len() - 1], &saved[..saved.len() - 1]);
         assert_eq!(
             shell_words::split(replay.last().unwrap()).unwrap(),
             [
-                "pi",
-                "--system-prompt",
-                "--resume",
-                "keep this prompt",
-                "--session-dir",
-                "/saved",
-                "--session",
-                "/new.json",
-                "--",
-                "--resume"
+                "/opt/bin/editor",
+                "--document",
+                "new file",
+                "--profile",
+                "untrusted"
             ]
         );
+        for forbidden in [
+            serde_json::json!({"arguments": [], "executable": "sh"}),
+            serde_json::json!({"arguments": [], "harness-adapter": "pi"}),
+            serde_json::json!({"arguments": [], "profile": "other"}),
+            serde_json::json!({"agent": "pi", "reference": "id"}),
+        ] {
+            assert!(harness_relaunch_argv(&saved, Some(&forbidden)).is_err());
+        }
     }
 
     #[test]
-    fn session_replay_rejects_provider_mismatch_and_oversized_wrapper() {
-        let session = AgentSession {
-            agent: SessionAgent::Pi,
-            reference: "/session.json".to_owned(),
-        };
-        for command in ["sh -c pi", "/opt/bin/omp", "python pi"] {
-            assert_eq!(
-                session_resume_argv(&saved_arguments(command), &session)
-                    .unwrap_err()
-                    .code,
-                "permission_denied"
-            );
+    fn relaunch_uses_only_trusted_adapter_option_and_handles_inline_commands() {
+        let saved = vec![
+            "--harness-adapter=none".to_owned(),
+            "--command=/opt/bin/pi --old".to_owned(),
+        ];
+        let metadata = serde_json::json!({"arguments": ["--generic"]});
+        assert_eq!(
+            decode_resume(
+                &harness_relaunch_argv(&saved, Some(&metadata))
+                    .unwrap()
+                    .unwrap()
+            ),
+            ["--harness-adapter=none", "--command=/opt/bin/pi --generic"]
+        );
+        assert!(
+            harness_relaunch_argv(
+                &saved,
+                Some(&serde_json::json!({"agent": "pi", "reference": "id"}))
+            )
+            .is_err()
+        );
+        for invalid in [
+            vec!["--command".to_owned()],
+            vec!["--profile".to_owned(), "--command".to_owned()],
+            vec!["--command".to_owned(), "''".to_owned()],
+            vec![
+                "--command".to_owned(),
+                "editor".to_owned(),
+                "--harness-adapter".to_owned(),
+                "invalid".to_owned(),
+            ],
+        ] {
+            assert!(harness_relaunch_argv(&invalid, None).is_err());
         }
-        assert_eq!(session_resume_argv(&[], &session).unwrap(), None);
-        let huge = saved_arguments(&format!("pi --model {}", "x".repeat(5000)));
-        let error = session_resume_argv(&huge, &session).unwrap_err();
-        assert_eq!(error.code, "session_replay_invalid");
-        assert!(error.message.contains("8192-byte"));
     }
 
     fn read_report(body: &[u8], version: u8, state: u8) -> io::Result<ActivityUpdate> {
@@ -2228,7 +2697,7 @@ mod tests {
     #[test]
     fn activity_v2_consumes_ordered_state_and_session_without_host_inputs() {
         let report = read_report(
-            br#"{"message":"ready","session":{"agent":"pi","reference":"/absolute/session.json"}}"#,
+            br#"{"message":"ready","session":{"arguments":["--document","/absolute/file"]}}"#,
             2,
             1,
         )
@@ -2237,10 +2706,7 @@ mod tests {
         assert_eq!(report.message.as_deref(), Some("ready"));
         assert_eq!(
             report.session.unwrap(),
-            AgentSession {
-                agent: SessionAgent::Pi,
-                reference: "/absolute/session.json".to_owned()
-            }
+            serde_json::json!({"arguments": ["--document", "/absolute/file"]})
         );
         let state_only = read_report(b"{}", 2, 2).unwrap();
         assert_eq!(state_only.state, ActivityState::Idle);
@@ -2262,10 +2728,7 @@ mod tests {
         let report = ActivityUpdate {
             state: ActivityState::Working,
             message: None,
-            session: Some(AgentSession {
-                agent: SessionAgent::Pi,
-                reference: "/session.json".to_owned(),
-            }),
+            session: Some(serde_json::json!({"arguments": ["--document", "/file"]})),
         };
         let error = publish_instance_activity(
             &InstanceId("unknown-scope".to_owned()),
@@ -2279,15 +2742,14 @@ mod tests {
     }
 
     #[test]
-    fn activity_rejects_old_protocol_unknown_fields_invalid_references_and_bounds() {
+    fn activity_rejects_old_protocol_unknown_fields_nonobject_metadata_and_bounds() {
         for body in [
             br#"{"profile":"other"}"#.as_slice(),
             br#"{"agent_label":"sh"}"#,
             br#"{"resume_argv":["sh"]}"#,
-            br#"{"session":{"agent":"pi","reference":"id","command":"sh"}}"#,
-            br#"{"session":{"agent":"other","reference":"id"}}"#,
-            br#"{"session":{"agent":"pi","reference":""}}"#,
-            br#"{"session":{"agent":"pi","reference":"bad\nid"}}"#,
+            br#"{"session":[]}"#,
+            br#"{"session":"not an object"}"#,
+            br#"{"session":1}"#,
             &[0xff],
         ] {
             assert_eq!(
@@ -2300,15 +2762,15 @@ mod tests {
         let oversized_message =
             serde_json::to_vec(&serde_json::json!({"message": "é".repeat(2049)})).unwrap();
         assert!(read_report(&oversized_message, 2, 0).is_err());
-        let oversized_reference = serde_json::to_vec(
-            &serde_json::json!({"session": {"agent": "omp", "reference": "x".repeat(4097)}}),
+        let oversized_metadata = serde_json::to_vec(
+            &serde_json::json!({"session": {"custom": "x".repeat(MAX_ACTIVITY_BODY_BYTES)}}),
         )
         .unwrap();
-        assert!(read_report(&oversized_reference, 2, 0).is_err());
+        assert!(read_report(&oversized_metadata, 2, 0).is_err());
         assert!(read_report(&vec![b' '; MAX_ACTIVITY_BODY_BYTES + 1], 2, 0).is_err());
         let boundary = serde_json::to_vec(&serde_json::json!({
             "message": "é".repeat(2048),
-            "session": {"agent": "pi", "reference": format!("/{}", "x".repeat(4095))},
+            "session": {"custom": "x".repeat(4097)},
         }))
         .unwrap();
         assert!(read_report(&boundary, 2, 0).is_ok());
@@ -2386,6 +2848,139 @@ mod tests {
     }
 
     #[test]
+    fn prepare_identity_does_not_infer_requirements_from_profile_name() {
+        let router = HerdrRouter::new(PathBuf::from("/nonexistent-herdr.sock"));
+        let mut request = crate::model::PrepareLaunchRequest {
+            workspace: crate::model::LaunchRequest {
+                workspace: WorkspaceSelection::Primary,
+                current_directory: PathBuf::from("/project"),
+            },
+            profile: String::new(),
+            agent_label: "editor".to_owned(),
+            replay_arguments: Vec::new(),
+            limits: ResourceLimits::default(),
+            herdr: None,
+            no_multiplex: false,
+            continuation: None,
+            continuation_token: None,
+        };
+        for profile in ["pi", "coding", "generic"] {
+            request.profile = profile.to_owned();
+            request.no_multiplex = false;
+            assert!(validate_prepare_identity(&request, &router).is_ok());
+            request.no_multiplex = true;
+            assert!(validate_prepare_identity(&request, &router).is_ok());
+        }
+        request.no_multiplex = false;
+        request.workspace.workspace = WorkspaceSelection::Here;
+        assert!(validate_prepare_identity(&request, &router).is_ok());
+    }
+
+    #[test]
+    fn tab_routing_and_continuation_completion_are_independent_of_workspace_selection() {
+        let fixture = ActivityFixture::new(false);
+        let router = HerdrRouter::new(PathBuf::from("/nonexistent-herdr.sock"));
+        let project = CanonicalProject {
+            id: fixture.record.workspace.project.clone(),
+            primary_checkout: fixture.record.workspace.primary_checkout.clone(),
+        };
+        for selection in [
+            WorkspaceSelection::Here,
+            WorkspaceSelection::Named(crate::model::WorkspaceName("review".to_owned())),
+        ] {
+            let mut workspace = fixture.record.workspace.clone();
+            workspace.selection = selection.clone();
+            let route = |request: &mut crate::model::PrepareLaunchRequest,
+                         identity: &ValidatedPrepareIdentity| {
+                route_prepare_launch(
+                    request,
+                    &project,
+                    &workspace,
+                    identity,
+                    &fixture.state,
+                    &router,
+                )
+            };
+            let handoff = crate::model::LaunchHandoff {
+                socket_path: "/control.sock".into(),
+                command: "pi".to_owned(),
+                mount_arguments: Vec::new(),
+                replay_arguments: Vec::new(),
+            };
+            let mut request = crate::model::PrepareLaunchRequest {
+                workspace: crate::model::LaunchRequest {
+                    current_directory: workspace.path.clone(),
+                    workspace: selection.clone(),
+                },
+                profile: "coding".to_owned(),
+                agent_label: "pi".to_owned(),
+                replay_arguments: Vec::new(),
+                limits: ResourceLimits::default(),
+                herdr: None,
+                no_multiplex: true,
+                continuation: None,
+                continuation_token: None,
+            };
+            let mut identity = validate_prepare_identity(&request, &router).unwrap();
+            assert!(route(&mut request, &identity).unwrap().is_none());
+            request.no_multiplex = false;
+            request.continuation = Some(Box::new(handoff));
+            // An unavailable Herdr must fail explicitly, never silently foreground.
+            assert!(route(&mut request, &identity).is_err());
+            let context = HerdrContext {
+                session_name: None,
+                workspace_id: Some("workspace".to_owned()),
+                pane_id: Some("pane".to_owned()),
+            };
+            request.herdr = Some(context.clone());
+            assert!(validate_prepare_identity(&request, &router).is_err());
+            let limits = ResourceLimits {
+                tasks_max: Some(42),
+                ..ResourceLimits::default()
+            };
+            let token = issue_continuation(
+                &fixture.state,
+                PendingContinuation {
+                    continuation: LauncherContinuation {
+                        socket_path: "/control.sock".into(),
+                        profile: request.profile.clone(),
+                        agent_label: request.agent_label.clone(),
+                        command: "pi".to_owned(),
+                        mount_arguments: Vec::new(),
+                        replay_arguments: Vec::new(),
+                        workspace: selection,
+                    },
+                    context,
+                    project: project.id.clone(),
+                    workspace_path: workspace.path.clone(),
+                    limits: limits.clone(),
+                    expires_at: Instant::now() + CONTINUATION_TTL,
+                    redeemed: true,
+                },
+            )
+            .unwrap();
+            request.continuation_token = Some(token.clone());
+            identity.pane = Some(HerdrPane {
+                pane_id: "pane".to_owned(),
+                workspace_id: "workspace".to_owned(),
+                tab_id: "tab".to_owned(),
+                host_cwd: workspace.path.clone(),
+            });
+            // Completing a validated handoff performs no more Herdr I/O.
+            assert!(route(&mut request, &identity).unwrap().is_none());
+            assert_eq!(request.limits, limits);
+            assert!(
+                !fixture
+                    .state
+                    .lock()
+                    .unwrap()
+                    .continuations
+                    .contains_key(&token)
+            );
+        }
+    }
+
+    #[test]
     fn queued_service_operation_expires_without_acquiring_the_gate() {
         let gate = Mutex::new(());
         let held = lock_service_gate(&gate, Instant::now() + Duration::from_secs(1)).unwrap();
@@ -2405,5 +3000,89 @@ mod tests {
         assert!(!stop_is_complete(InstanceState::Stopping));
         assert!(stop_is_complete(InstanceState::Exited));
         assert!(stop_is_complete(InstanceState::Failed));
+    }
+
+    #[test]
+    fn freezer_controls_reject_nonrunning_and_unknown_instances_without_mutating_records() {
+        let fixture = ActivityFixture::new(false);
+        for lifecycle in [
+            InstanceState::Starting,
+            InstanceState::Stopping,
+            InstanceState::Exited,
+            InstanceState::Failed,
+        ] {
+            let mut state = lock_state(&fixture.state).unwrap();
+            let before = state
+                .registry
+                .update(&fixture.record.id, |record| {
+                    record.state = lifecycle;
+                    record.freezer_state = FreezerState::Frozen;
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                running_freezer_instance(&state.registry, &before.id)
+                    .unwrap_err()
+                    .code,
+                "instance_not_running"
+            );
+            assert_eq!(state.registry.get(&before.id), Some(&before));
+        }
+        let state = lock_state(&fixture.state).unwrap();
+        assert_eq!(
+            running_freezer_instance(&state.registry, &InstanceId("f".repeat(64)))
+                .unwrap_err()
+                .code,
+            "instance_not_found"
+        );
+    }
+
+    #[test]
+    fn running_freezer_controls_are_independent_of_freezer_and_activity_states() {
+        let fixture = ActivityFixture::new(false);
+        for freezer_state in [
+            FreezerState::Thawed,
+            FreezerState::Freezing,
+            FreezerState::Frozen,
+            FreezerState::Thawing,
+        ] {
+            let mut state = lock_state(&fixture.state).unwrap();
+            let before = state
+                .registry
+                .update(&fixture.record.id, |record| {
+                    record.freezer_state = freezer_state;
+                    record.activity = Some(ActivityUpdate {
+                        state: ActivityState::Blocked,
+                        message: Some("approval pending".to_owned()),
+                        session: None,
+                    });
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                running_freezer_instance(&state.registry, &before.id).unwrap(),
+                &before
+            );
+        }
+    }
+
+    #[test]
+    fn freezer_authorization_matches_stop_and_rejects_cross_instance_control() {
+        let own = InstanceId("a".repeat(64));
+        let other = InstanceId("b".repeat(64));
+        assert!(authorize_instance(None, &own).is_ok());
+        assert!(authorize_instance(Some(&own), &own).is_ok());
+        assert_eq!(
+            authorize_instance(Some(&other), &own).unwrap_err().code,
+            "permission_denied"
+        );
+        assert_eq!(
+            operation_name(&ControlOperation::FreezeInstance { id: own.clone() }),
+            "freeze_instance"
+        );
+        assert_eq!(
+            operation_name(&ControlOperation::ThawInstance { id: own }),
+            "thaw_instance"
+        );
     }
 }

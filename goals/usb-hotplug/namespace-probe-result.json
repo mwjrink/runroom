@@ -1,0 +1,30 @@
+{
+  "purpose": "Planning-only feasibility check; no Runroom implementation changes",
+  "uid": 1000,
+  "command": "cc -static -O2 /tmp/runroom-usb-plan-probe.c -o /tmp/runroom-usb-plan-probe && python /tmp/runroom-usb-plan-probe.py",
+  "result": "passed",
+  "stdout": [
+    "PASS: normal-user helper updates a live owned Bubblewrap namespace (uid=1000)",
+    "PASS: stable /dev/kindle endpoint: ABSENT:2 -> NODE:1:3:READ=0:UID=65534:GID=65534:MODE=666 -> ABSENT:2 -> NODE:1:5:READ=1:UID=65534:GID=65534:MODE=666",
+    "PASS: real device inode permissions preserved; outer namespace unchanged",
+    "LIMIT: character-device mount mechanism proven using /dev/null and /dev/zero; USB/MTP reconnection and daemon integration not exercised"
+  ],
+  "working_mechanism": [
+    "Prepare a detached device bind mount in a short-lived owned user/mount namespace with the source visible, using open_tree.",
+    "Transfer the detached mount FD with SCM_RIGHTS to a separate single-thread helper.",
+    "Obtain the sandbox mount namespace's actual owning user namespace with NS_GET_USERNS, rather than assuming the foreground process's user namespace owns the mounts.",
+    "Enter the owning user and mount namespaces, resolve the destination through the sandbox root FD, and attach with move_mount.",
+    "Detach the mounted device and remove its placeholder on disconnect; attach the replacement at the same path on reconnect."
+  ],
+  "unsuccessful_approaches": [
+    { "approach": "Enter the foreground process's user namespace then its mount namespace", "observed_error": "setns owned mount namespace: Operation not permitted" },
+    { "approach": "Clone a foreign source device FD after entering the sandbox mount namespace", "observed_error": "clone real device mount from fd: Invalid argument" },
+    { "approach": "Classic bind using proc-self FD paths after namespace entry", "observed_error": "bind real device through pinned descriptors: No such file or directory" }
+  ],
+  "limits": [
+    "Proven only on the current Linux/Bubblewrap host; this is not a portability guarantee.",
+    "Mode/UID/GID and actual new-open read behavior checked; specific USB permissions, ACL configurations, libusb hotplug notifications, physical reconnection and MTP transactions remain to be verified.",
+    "The outer namespace check covered absence/presence of /dev/kindle; it was not a comprehensive filesystem diff.",
+    "The throwaway probe is not production code: authentication, strict FD validation, destination safety, cancellation, races, recovery and lifecycle cleanup must be implemented and tested."
+  ]
+}

@@ -16,7 +16,7 @@ use tracing::debug;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, Value};
 
-use crate::model::{InstanceId, ProcessId, ResourceLimits, StopMode};
+use crate::model::{FreezerState, InstanceId, ProcessId, ResourceLimits, StopMode};
 
 const SYSTEMD_DESTINATION: &str = "org.freedesktop.systemd1";
 const SYSTEMD_MANAGER_PATH: &str = "/org/freedesktop/systemd1";
@@ -26,6 +26,8 @@ const UNIT_PREFIX: &str = "runroom-";
 const UNIT_SUFFIX: &str = ".scope";
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTACH_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FREEZER_TIMEOUT: Duration = Duration::from_secs(5);
+const FREEZER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 type SystemdUnit = (
     String,
@@ -81,6 +83,27 @@ pub trait ScopeBackend: Send + Sync {
     /// Returns the backend error when scope state cannot be read.
     fn inspect(&self, handle: &ScopeHandle) -> Result<ScopeState, Self::Error>;
 
+    /// Read the scope's current cgroup freezer state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when freezer support is unavailable or state cannot be read.
+    fn inspect_freezer(&self, handle: &ScopeHandle) -> Result<FreezerState, Self::Error>;
+
+    /// Freeze the complete scope, returning only after it is observed frozen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported freezing, inactive scopes, or a bounded wait timeout.
+    fn freeze(&self, handle: &ScopeHandle) -> Result<(), Self::Error>;
+
+    /// Thaw the complete scope, returning only after it is observed thawed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported thawing, inactive scopes, or a bounded wait timeout.
+    fn thaw(&self, handle: &ScopeHandle) -> Result<(), Self::Error>;
+
     /// Stop every process still contained by the scope.
     ///
     /// # Errors
@@ -127,7 +150,9 @@ impl SystemdScopeBackend {
     ) -> Result<Self, SystemdScopeError> {
         let ownership = ScopeOwnership::new(registry_path, recorded)?;
         Ok(Self {
-            connection: Connection::session()?,
+            connection: zbus::blocking::connection::Builder::session()?
+                .method_timeout(FREEZER_TIMEOUT)
+                .build()?,
             ownership,
         })
     }
@@ -143,13 +168,13 @@ impl SystemdScopeBackend {
     }
 
     fn unit(&self, path: OwnedObjectPath) -> Result<Proxy<'_>, SystemdScopeError> {
-        Proxy::new(
-            &self.connection,
-            SYSTEMD_DESTINATION,
-            path,
-            SYSTEMD_UNIT_INTERFACE,
-        )
-        .map_err(SystemdScopeError::from)
+        zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&self.connection)
+            .destination(SYSTEMD_DESTINATION)?
+            .path(path)?
+            .interface(SYSTEMD_UNIT_INTERFACE)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .map_err(SystemdScopeError::from)
     }
 
     fn unit_path(&self, handle: &ScopeHandle) -> Result<OwnedObjectPath, SystemdScopeError> {
@@ -157,6 +182,60 @@ impl SystemdScopeBackend {
         self.manager()?
             .call("GetUnit", &(handle.0.as_str(),))
             .map_err(SystemdScopeError::from)
+    }
+
+    fn change_freezer(
+        &self,
+        handle: &ScopeHandle,
+        target: FreezerState,
+    ) -> Result<(), SystemdScopeError> {
+        self.ownership.authorize(handle)?;
+        if self.inspect(handle)? != ScopeState::Active {
+            return Err(SystemdScopeError::FreezerInactive(handle.clone()));
+        }
+        let deadline = Instant::now() + FREEZER_TIMEOUT;
+        let method = if target == FreezerState::Frozen {
+            "FreezeUnit"
+        } else {
+            "ThawUnit"
+        };
+        let manager = self.manager()?;
+        loop {
+            // Always request the operation: frozen-by-parent must become an explicit
+            // freeze so a later parent thaw cannot silently resume this scope.
+            let requested: Result<(), zbus::Error> = manager.call(method, &(handle.0.as_str(),));
+            match requested {
+                Ok(()) => {
+                    return wait_for_freezer(handle, target, deadline, || {
+                        if self.inspect(handle)? != ScopeState::Active {
+                            return Err(SystemdScopeError::FreezerInactive(handle.clone()));
+                        }
+                        self.inspect_freezer(handle)
+                    });
+                }
+                Err(error) if is_freezer_busy(&error) => {
+                    let observed = self.inspect_freezer(handle)?;
+                    let in_progress = if target == FreezerState::Frozen {
+                        FreezerState::Freezing
+                    } else {
+                        FreezerState::Thawing
+                    };
+                    if observed != in_progress {
+                        return Err(freezer_bus_error(handle, target, error));
+                    }
+                    wait_for_freezer(handle, target, deadline, || self.inspect_freezer(handle))?;
+                    // Retry only a matching operation already in flight, including
+                    // promoting a completed parent freeze into our own freeze.
+                    if Instant::now() >= deadline {
+                        return Err(SystemdScopeError::FreezerTimeout {
+                            scope: handle.clone(),
+                            target,
+                        });
+                    }
+                }
+                Err(error) => return Err(freezer_bus_error(handle, target, error)),
+            }
+        }
     }
 }
 
@@ -356,6 +435,33 @@ impl ScopeBackend for SystemdScopeBackend {
         }
     }
 
+    fn inspect_freezer(&self, handle: &ScopeHandle) -> Result<FreezerState, Self::Error> {
+        let path = match self.unit_path(handle) {
+            Ok(path) => path,
+            Err(SystemdScopeError::Bus(error)) if is_missing_unit(&error) => {
+                return Ok(FreezerState::Thawed);
+            }
+            Err(error) => return Err(error),
+        };
+        let unit = self.unit(path)?;
+        let active_state: String = unit.get_property("ActiveState")?;
+        if matches!(active_state.as_str(), "inactive" | "failed") {
+            return Ok(FreezerState::Thawed);
+        }
+        let state: String = unit
+            .get_property("FreezerState")
+            .map_err(|error| freezer_bus_error(handle, FreezerState::Thawed, error))?;
+        parse_freezer_state(&state)
+    }
+
+    fn freeze(&self, handle: &ScopeHandle) -> Result<(), Self::Error> {
+        self.change_freezer(handle, FreezerState::Frozen)
+    }
+
+    fn thaw(&self, handle: &ScopeHandle) -> Result<(), Self::Error> {
+        self.change_freezer(handle, FreezerState::Thawed)
+    }
+
     fn stop(&self, handle: &ScopeHandle, mode: StopMode) -> Result<(), Self::Error> {
         self.ownership.authorize(handle)?;
         let manager = self.manager()?;
@@ -369,6 +475,8 @@ impl ScopeBackend for SystemdScopeBackend {
                 return Err(error.into());
             }
         }
+        // systemd automatically thaws a unit before executing its stop job.
+        // See systemctl(1), "freeze"; this also permits graceful SIGTERM handling.
         let stopped: Result<OwnedObjectPath, zbus::Error> =
             manager.call("StopUnit", &(handle.0.as_str(), "replace"));
         match stopped {
@@ -414,6 +522,13 @@ pub enum SystemdScopeError {
     Ownership(io::Error),
     ForeignScope(ScopeHandle),
     UnknownState(String),
+    UnknownFreezerState(String),
+    FreezerUnsupported(zbus::Error),
+    FreezerInactive(ScopeHandle),
+    FreezerTimeout {
+        scope: ScopeHandle,
+        target: FreezerState,
+    },
     AttachTimeout {
         process: ProcessId,
         scope: ScopeHandle,
@@ -432,6 +547,22 @@ impl Display for SystemdScopeError {
                 handle.0
             ),
             Self::UnknownState(state) => write!(formatter, "unknown systemd unit state: {state}"),
+            Self::UnknownFreezerState(state) => {
+                write!(formatter, "unknown systemd freezer state: {state}")
+            }
+            Self::FreezerUnsupported(error) => write!(
+                formatter,
+                "systemd cgroup freezing is unsupported; a unified cgroup hierarchy with freezer support is required: {error}"
+            ),
+            Self::FreezerInactive(scope) => {
+                write!(formatter, "scope {} is not active for freeze/thaw", scope.0)
+            }
+            Self::FreezerTimeout { scope, target } => write!(
+                formatter,
+                "timed out waiting for scope {} to become {}",
+                scope.0,
+                target.as_str()
+            ),
             Self::AttachTimeout { process, scope } => write!(
                 formatter,
                 "timed out attaching PID {} to {}",
@@ -444,9 +575,14 @@ impl Display for SystemdScopeError {
 impl Error for SystemdScopeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Bus(error) => Some(error),
+            Self::Bus(error) | Self::FreezerUnsupported(error) => Some(error),
             Self::CpuSelection(error) | Self::Ownership(error) => Some(error),
-            Self::UnknownState(_) | Self::AttachTimeout { .. } | Self::ForeignScope(_) => None,
+            Self::UnknownState(_)
+            | Self::UnknownFreezerState(_)
+            | Self::AttachTimeout { .. }
+            | Self::FreezerTimeout { .. }
+            | Self::FreezerInactive(_)
+            | Self::ForeignScope(_) => None,
         }
     }
 }
@@ -461,6 +597,94 @@ impl From<io::Error> for SystemdScopeError {
     fn from(error: io::Error) -> Self {
         Self::CpuSelection(error)
     }
+}
+
+fn parse_freezer_state(state: &str) -> Result<FreezerState, SystemdScopeError> {
+    // systemd's src/basic/unit-def.c freezer_state_table uses "running", not
+    // "thawed", and exposes parent-initiated freezes as separate strings.
+    match state {
+        "running" => Ok(FreezerState::Thawed),
+        "freezing" | "freezing-by-parent" => Ok(FreezerState::Freezing),
+        "frozen" | "frozen-by-parent" => Ok(FreezerState::Frozen),
+        "thawing" => Ok(FreezerState::Thawing),
+        state => Err(SystemdScopeError::UnknownFreezerState(state.to_owned())),
+    }
+}
+
+fn wait_for_freezer(
+    handle: &ScopeHandle,
+    target: FreezerState,
+    deadline: Instant,
+    mut inspect: impl FnMut() -> Result<FreezerState, SystemdScopeError>,
+) -> Result<(), SystemdScopeError> {
+    loop {
+        if inspect()? == target {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(SystemdScopeError::FreezerTimeout {
+                scope: handle.clone(),
+                target,
+            });
+        }
+        thread::sleep(FREEZER_POLL_INTERVAL.min(remaining));
+    }
+}
+
+fn freezer_bus_error(
+    handle: &ScopeHandle,
+    target: FreezerState,
+    error: zbus::Error,
+) -> SystemdScopeError {
+    match &error {
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.NotSupported"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.UnknownProperty"
+            ) =>
+        {
+            SystemdScopeError::FreezerUnsupported(error)
+        }
+        zbus::Error::FDO(source)
+            if matches!(
+                source.as_ref(),
+                zbus::fdo::Error::NotSupported(_)
+                    | zbus::fdo::Error::UnknownMethod(_)
+                    | zbus::fdo::Error::UnknownProperty(_)
+            ) =>
+        {
+            SystemdScopeError::FreezerUnsupported(error)
+        }
+        zbus::Error::InputOutput(error) if error.kind() == io::ErrorKind::TimedOut => {
+            SystemdScopeError::FreezerTimeout {
+                scope: handle.clone(),
+                target,
+            }
+        }
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.Timeout" | "org.freedesktop.DBus.Error.NoReply"
+            ) =>
+        {
+            SystemdScopeError::FreezerTimeout {
+                scope: handle.clone(),
+                target,
+            }
+        }
+        _ => SystemdScopeError::Bus(error),
+    }
+}
+
+fn is_freezer_busy(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.systemd1.UnitBusy"
+    )
 }
 
 fn selected_cpu_mask(limits: &ResourceLimits, available: &CpuSet) -> io::Result<Option<Vec<u8>>> {
@@ -546,6 +770,94 @@ fn is_missing_process(error: &zbus::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn systemd_freezer_strings_include_parent_freezes_and_running() {
+        for (state, expected) in [
+            ("running", FreezerState::Thawed),
+            ("freezing", FreezerState::Freezing),
+            ("freezing-by-parent", FreezerState::Freezing),
+            ("frozen", FreezerState::Frozen),
+            ("frozen-by-parent", FreezerState::Frozen),
+            ("thawing", FreezerState::Thawing),
+        ] {
+            assert_eq!(parse_freezer_state(state).unwrap(), expected, "{state}");
+        }
+        assert!(matches!(
+            parse_freezer_state("thawed"),
+            Err(SystemdScopeError::UnknownFreezerState(_))
+        ));
+    }
+
+    #[test]
+    fn freezer_wait_requires_observed_completion_and_times_out_in_transition() {
+        let handle = ScopeHandle("test.scope".to_owned());
+        let mut states = [FreezerState::Freezing, FreezerState::Frozen].into_iter();
+        wait_for_freezer(
+            &handle,
+            FreezerState::Frozen,
+            Instant::now() + Duration::from_secs(1),
+            || Ok(states.next().expect("no read after observed completion")),
+        )
+        .unwrap();
+        for state in [
+            FreezerState::Thawed,
+            FreezerState::Freezing,
+            FreezerState::Thawing,
+        ] {
+            assert!(matches!(
+                wait_for_freezer(&handle, FreezerState::Frozen, Instant::now(), || Ok(state)),
+                Err(SystemdScopeError::FreezerTimeout {
+                    target: FreezerState::Frozen,
+                    ..
+                })
+            ));
+        }
+        wait_for_freezer(&handle, FreezerState::Frozen, Instant::now(), || {
+            Ok(FreezerState::Frozen)
+        })
+        .unwrap();
+        let mut states = [FreezerState::Thawing, FreezerState::Thawed].into_iter();
+        wait_for_freezer(
+            &handle,
+            FreezerState::Thawed,
+            Instant::now() + Duration::from_secs(1),
+            || Ok(states.next().expect("no read after observed completion")),
+        )
+        .unwrap();
+        assert!(matches!(
+            wait_for_freezer(&handle, FreezerState::Thawed, Instant::now(), || {
+                Ok(FreezerState::Frozen)
+            }),
+            Err(SystemdScopeError::FreezerTimeout {
+                target: FreezerState::Thawed,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn missing_freezer_support_and_bus_timeouts_have_explicit_errors() {
+        let handle = ScopeHandle("test.scope".to_owned());
+        for error in [
+            zbus::fdo::Error::NotSupported("unified cgroup hierarchy required".to_owned()),
+            zbus::fdo::Error::UnknownMethod("FreezeUnit".to_owned()),
+            zbus::fdo::Error::UnknownProperty("FreezerState".to_owned()),
+        ] {
+            assert!(matches!(
+                freezer_bus_error(&handle, FreezerState::Frozen, error.into()),
+                SystemdScopeError::FreezerUnsupported(_)
+            ));
+        }
+        let error = io::Error::new(io::ErrorKind::TimedOut, "manager did not reply");
+        assert!(matches!(
+            freezer_bus_error(&handle, FreezerState::Frozen, error.into()),
+            SystemdScopeError::FreezerTimeout {
+                target: FreezerState::Frozen,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn count_selects_lowest_available_cpus_and_rejects_oversubscription() {

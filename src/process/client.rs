@@ -75,6 +75,32 @@ impl HostClient {
         }
     }
 
+    /// Freeze every process in an active instance and return its observed state.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport/protocol errors, authorization errors, invalid instance
+    /// state errors, or unsupported freezer and freeze timeout failures.
+    pub fn freeze_instance(&self, id: InstanceId) -> io::Result<InstanceRecord> {
+        match self.request(ControlOperation::FreezeInstance { id })? {
+            ControlResult::InstanceFrozen(instance) => Ok(instance),
+            _ => Err(unexpected_result()),
+        }
+    }
+
+    /// Thaw every process in an active instance and return its observed state.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport/protocol errors, authorization errors, invalid instance
+    /// state errors, or unsupported freezer and thaw timeout failures.
+    pub fn thaw_instance(&self, id: InstanceId) -> io::Result<InstanceRecord> {
+        match self.request(ControlOperation::ThawInstance { id })? {
+            ControlResult::InstanceThawed(instance) => Ok(instance),
+            _ => Err(unexpected_result()),
+        }
+    }
+
     /// Retire a managed worktree when no active instance uses its path.
     ///
     /// # Errors
@@ -129,11 +155,68 @@ impl HostClient {
         }
     }
 
-    fn request(&self, operation: ControlOperation) -> io::Result<ControlResult> {
-        let service_operation = matches!(operation, ControlOperation::ManageServices { .. });
+    /// Execute a bounded managed-RPC control request.
+    ///
+    /// # Errors
+    /// Returns transport errors or daemon rejection.
+    pub fn rpc(
+        &self,
+        request: crate::protocol::RpcRequest,
+    ) -> io::Result<crate::protocol::RpcResult> {
+        match self.request(ControlOperation::Rpc(request))? {
+            ControlResult::Rpc(result) => Ok(result),
+            _ => Err(unexpected_result()),
+        }
+    }
+
+    /// Claim a managed session and switch this connection to framed RPC transport.
+    ///
+    /// # Errors
+    /// Returns transport, authorization, or competing-controller errors.
+    pub fn attach_rpc(&self, id: String) -> io::Result<std::os::unix::net::UnixStream> {
         let mut stream = connect_control(&self.socket_path)?;
-        if service_operation {
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+        let request_id = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        write_control_request(
+            &mut stream,
+            &ControlRequest {
+                request_id,
+                operation: ControlOperation::Rpc(crate::protocol::RpcRequest::Attach { id }),
+            },
+        )?;
+        let response = read_control_response(&mut stream)?;
+        if response.request_id != request_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "RPC response ID mismatch",
+            ));
+        }
+        match response.result {
+            Ok(ControlResult::Rpc(crate::protocol::RpcResult::Session { .. })) => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                Ok(stream)
+            }
+            Err(error) => Err(io::Error::other(format!(
+                "[{}]: {}",
+                error.code, error.message
+            ))),
+            _ => Err(unexpected_result()),
+        }
+    }
+
+    fn request(&self, operation: ControlOperation) -> io::Result<ControlResult> {
+        let read_timeout = match &operation {
+            ControlOperation::Rpc(crate::protocol::RpcRequest::Start { .. }) => Some(30),
+            ControlOperation::ManageServices { .. } => Some(120),
+            // Leave time for the bounded backend wait to return its diagnostic.
+            ControlOperation::FreezeInstance { .. } | ControlOperation::ThawInstance { .. } => {
+                Some(15)
+            }
+            _ => None,
+        };
+        let mut stream = connect_control(&self.socket_path)?;
+        if let Some(seconds) = read_timeout {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(seconds)))?;
         }
         let request_id = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         write_control_request(

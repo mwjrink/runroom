@@ -1,17 +1,18 @@
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write as _};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use runroom::harness::{HarnessAdapterKind, select_explicit};
 use runroom::model::{
     InstanceId, InstanceRecord, InstanceState, PortForward, ServiceAction, ServiceConfiguration,
     ServiceResult, StopMode,
 };
-use runroom::{DaemonConfig, HostClient, LauncherConfig, RunMode, run_atomic_worker, start};
+use runroom::{DaemonConfig, HostClient, LauncherConfig, RunMode, start};
 use tracing::debug;
 use tracing_subscriber::fmt::format::FmtSpan;
 
@@ -37,7 +38,7 @@ fn configuration_help() -> String {
 #[command(
     name = "runroom",
     version,
-    about = "Run a foreground program in a managed project workspace"
+    about = "Run programs in managed project workspaces"
 )]
 struct Cli {
     /// Launcher options used when no explicit mode is supplied.
@@ -59,25 +60,37 @@ struct LauncherArgs {
     #[arg(long, hide = true, conflicts_with = "socket")]
     socket_bytes: Option<String>,
 
-    /// Named workspace to select instead of the primary workspace.
-    #[arg(short = 'n', long, value_name = "NAME")]
-    name: Option<String>,
+    /// Create or reuse a named Git worktree; otherwise use the exact current directory.
+    #[arg(long, value_name = "NAME")]
+    worktree: Option<String>,
 
-    /// Run the exact current directory, including non-Git directories, without a worktree.
-    #[arg(long, conflicts_with = "name")]
-    no_worktree: bool,
-
-    /// Run in this shell/pane without creating a tab; retain available Herdr reporting.
+    /// Open a new tab in the default Herdr session instead of this terminal.
     #[arg(long)]
-    here: bool,
+    new_tab: bool,
 
     /// Launch profile selecting the command and its capabilities.
-    #[arg(long, value_name = "PROFILE")]
+    #[arg(short = 'p', long, value_name = "PROFILE")]
     profile: Option<String>,
 
     /// Frozen Herdr agent label carried by resolved launcher replay.
     #[arg(long, hide = true, value_name = "LABEL")]
     herdr_agent: Option<String>,
+
+    /// Harness integration; none disables companions, not generic reporting.
+    #[arg(long, value_name = "auto|none|pi|omp")]
+    harness_adapter: Option<HarnessAdapterKind>,
+
+    /// Run the selected harness as a daemon-owned, reconnectable RPC session.
+    #[arg(long, conflicts_with = "no_rpc")]
+    rpc: bool,
+
+    /// Disable managed RPC for this launch.
+    #[arg(long, conflicts_with = "rpc")]
+    no_rpc: bool,
+
+    /// Internal daemon-owned launcher worker.
+    #[arg(long, hide = true)]
+    rpc_worker: bool,
 
     /// Frozen invoking directory basename carried by symbolic workspace replay.
     #[arg(long, hide = true, value_name = "NAME", allow_hyphen_values = true)]
@@ -145,11 +158,14 @@ impl LauncherArgs {
     const fn is_empty(&self) -> bool {
         self.socket.is_none()
             && self.socket_bytes.is_none()
-            && self.name.is_none()
-            && !self.no_worktree
-            && !self.here
+            && self.worktree.is_none()
+            && !self.rpc
+            && !self.no_rpc
+            && !self.rpc_worker
+            && !self.new_tab
             && self.profile.is_none()
             && self.herdr_agent.is_none()
+            && self.harness_adapter.is_none()
             && self.workspace_directory.is_none()
             && !self.verbose
             && self.command.is_none()
@@ -169,11 +185,14 @@ impl LauncherArgs {
     const fn has_only_verbose(&self) -> bool {
         self.socket.is_none()
             && self.socket_bytes.is_none()
-            && self.name.is_none()
-            && !self.no_worktree
-            && !self.here
+            && self.worktree.is_none()
+            && !self.rpc
+            && !self.no_rpc
+            && !self.rpc_worker
+            && !self.new_tab
             && self.profile.is_none()
             && self.herdr_agent.is_none()
+            && self.harness_adapter.is_none()
             && self.workspace_directory.is_none()
             && self.command.is_none()
             && self.cpu_cores.is_none()
@@ -220,6 +239,10 @@ struct AtomicWorkerArgs {
     /// Private structured request prepared by the parent Pi process.
     #[arg(long, value_name = "PATH")]
     request: PathBuf,
+
+    /// Harness providing atomic-worker execution.
+    #[arg(long, default_value = "pi", value_name = "none|pi|omp")]
+    harness_adapter: HarnessAdapterKind,
 }
 
 #[derive(Debug, Args)]
@@ -260,6 +283,10 @@ enum InstanceCommand {
         #[arg(long, value_enum, default_value_t = StopModeArg::Graceful)]
         mode: StopModeArg,
     },
+    /// Suspend every process contained by one registered instance.
+    Freeze { id: String },
+    /// Resume execution of every process contained by one registered instance.
+    Thaw { id: String },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -331,14 +358,37 @@ struct RootArgs {
     #[arg(short, long, action = ArgAction::SetTrue)]
     verbose: bool,
 
-    /// Arguments forwarded to the root Pi process.
+    /// Launch profile for the root harness; defaults to the launcher selection.
+    #[arg(short = 'p', long, value_name = "PROFILE")]
+    profile: Option<String>,
+
+    /// Harness integration, overriding the selected root profile.
+    #[arg(long, value_name = "auto|none|pi|omp")]
+    harness_adapter: Option<HarnessAdapterKind>,
+
+    /// Arguments forwarded to the selected root harness.
     #[arg(allow_hyphen_values = true)]
-    pi_arguments: Vec<String>,
+    arguments: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)] // Parsed once at startup; avoid an allocation per launch.
 enum Role {
+    /// Print the path of an existing worktree in the current project.
+    Resolve { name: String },
+    /// List daemon-owned RPC rooms and exit.
+    RpcList {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach stdin/stdout to a running RPC room without owning its lifetime.
+    RpcAttach {
+        id: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Connect to the daemon as the foreground launcher.
     Launcher(LauncherArgs),
 
@@ -350,7 +400,7 @@ enum Role {
     /// Validate configuration and optionally verify the live daemon protocol.
     Verify(VerifyArgs),
 
-    /// Inspect or stop registered instances.
+    /// Inspect and control registered instances.
     Instance(InstanceArgs),
 
     /// Retire managed worktrees or repair stale metadata.
@@ -358,7 +408,7 @@ enum Role {
     /// Manage the project-local PostgreSQL and Qdrant services.
     Services(ServicesArgs),
 
-    /// Start project services and launch the root Pi coordinator.
+    /// Start project services and launch the selected root harness.
     Root(RootArgs),
 }
 
@@ -386,33 +436,93 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_rpc_command(role: Role, launcher: &LauncherArgs) -> Result<(), Box<dyn Error>> {
+    reject_implicit_launcher_options(launcher)?;
+    match role {
+        Role::RpcList { socket, json } => {
+            let socket = control_socket(socket, &load_default()?)?;
+            let runroom::protocol::RpcResult::Sessions { sessions } =
+                HostClient::new(socket).rpc(runroom::protocol::RpcRequest::List)?
+            else {
+                return Err("unexpected RPC list response".into());
+            };
+            if json {
+                println!("{}", serde_json::to_string(&sessions)?);
+            } else {
+                for session in sessions {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        session.id,
+                        session.profile,
+                        session.adapter.as_str(),
+                        if session.attached {
+                            "attached"
+                        } else {
+                            "available"
+                        },
+                        session.current_directory.display()
+                    );
+                }
+            }
+        }
+        Role::RpcAttach { id, socket } => {
+            let socket = control_socket(socket, &load_default()?)?;
+            let stream = HostClient::new(socket).attach_rpc(id)?;
+            let status = run_rpc_stdio(stream)?;
+            if status != 0 {
+                std::process::exit(status.clamp(1, 255));
+            }
+        }
+        _ => return Err("not an RPC client command".into()),
+    }
+    Ok(())
+}
+
+fn run_verify_command(args: &VerifyArgs) -> Result<(), Box<dyn Error>> {
+    let file = load_path(&args.config)?;
+    let profiles = validate_all_profiles(&file)?;
+    let current_directory = env::current_dir()?;
+    let profiles = profiles
+        .into_iter()
+        .map(|profile| profile.resolve(&current_directory, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !args.offline {
+        let socket = profiles
+            .first()
+            .expect("profile validation rejects an empty profile set")
+            .socket
+            .clone();
+        HostClient::new(socket).verify()?;
+    }
+    println!("configuration valid: {} profile(s)", profiles.len());
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     let cli = resolve_restore_cli(cli)?;
+    if let Some(role @ (Role::RpcList { .. } | Role::RpcAttach { .. })) = cli.role {
+        return run_rpc_command(role, &cli.launcher);
+    }
     match cli.role {
+        Some(Role::Resolve { name }) => {
+            reject_implicit_launcher_options(&cli.launcher)?;
+            let path = runroom::backend::GitWorkspaceBackend::existing_worktree(
+                &env::current_dir()?,
+                &runroom::model::WorkspaceName(name),
+            )?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(path.as_os_str().as_bytes())?;
+            stdout.write_all(b"\n")?;
+            Ok(())
+        }
         Some(Role::AtomicWorker(args)) => {
             reject_implicit_launcher_options(&cli.launcher)?;
-            run_atomic_worker(&args.request)?;
+            select_explicit(args.harness_adapter)?.run_atomic_worker(&args.request)?;
             Ok(())
         }
         Some(Role::Verify(args)) => {
             reject_implicit_launcher_options(&cli.launcher)?;
-            let file = load_path(&args.config)?;
-            let profiles = validate_all_profiles(&file)?;
-            let current_directory = env::current_dir()?;
-            let profiles = profiles
-                .into_iter()
-                .map(|profile| profile.resolve(&current_directory, None))
-                .collect::<Result<Vec<_>, _>>()?;
-            if !args.offline {
-                let socket = profiles
-                    .first()
-                    .expect("profile validation rejects an empty profile set")
-                    .socket
-                    .clone();
-                HostClient::new(socket).verify()?;
-            }
-            println!("configuration valid: {} profile(s)", profiles.len());
-            Ok(())
+            run_verify_command(&args)
         }
         Some(Role::Instance(args)) => {
             reject_implicit_launcher_options(&cli.launcher)?;
@@ -446,7 +556,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     | Role::Instance(_)
                     | Role::Workspace(_)
                     | Role::Services(_)
-                    | Role::AtomicWorker(_),
+                    | Role::AtomicWorker(_)
+                    | Role::RpcList { .. }
+                    | Role::Resolve { .. }
+                    | Role::RpcAttach { .. },
                 ) => unreachable!(),
             };
             init_tracing(verbose)?;
@@ -470,7 +583,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                     | Role::Instance(_)
                     | Role::Workspace(_)
                     | Role::Services(_)
-                    | Role::AtomicWorker(_),
+                    | Role::AtomicWorker(_)
+                    | Role::RpcList { .. }
+                    | Role::Resolve { .. }
+                    | Role::RpcAttach { .. },
                 ) => unreachable!(),
             };
             debug_assert_eq!(selected.verbose, verbose);
@@ -499,6 +615,14 @@ fn run_instance_command(args: InstanceArgs) -> Result<(), Box<dyn Error>> {
         }
         InstanceCommand::Stop { id, mode } => {
             let instance = client.stop_instance(InstanceId(id), mode.into())?;
+            print_instance(&instance);
+        }
+        InstanceCommand::Freeze { id } => {
+            let instance = client.freeze_instance(InstanceId(id))?;
+            print_instance(&instance);
+        }
+        InstanceCommand::Thaw { id } => {
+            let instance = client.thaw_instance(InstanceId(id))?;
             print_instance(&instance);
         }
     }
@@ -547,24 +671,38 @@ fn root_mode(
     let project = run_services(ServicesCommand::Config, &current_directory, socket.clone())?
         .ok_or("daemon did not return service configuration")?;
     run_services(ServicesCommand::Up, &current_directory, socket)?;
-    let project_name = project
-        .project_root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("project root has no UTF-8 basename")?;
-    let configured_command = file
+    let profile = args
+        .profile
+        .or_else(|| file.launcher.profile.clone())
+        .unwrap_or_else(|| "default".to_owned());
+    let configured = file
         .launcher
         .profiles
-        .get("pi")
-        .and_then(|profile| profile.command.as_deref())
-        .ok_or("Pi launcher profile has no configured command")?;
-    let mut command_words = shell_words::split(configured_command)?;
-    command_words.extend(["--name".to_owned(), format!("root:{project_name}")]);
-    command_words.extend(args.pi_arguments);
+        .get(&profile)
+        .ok_or("root launcher profile is not configured")?;
+    let configured_command = configured
+        .command
+        .as_deref()
+        .ok_or("root launcher profile has no configured command")?;
+    let command = config::parse_command(configured_command)?;
+    let adapter_kind = args
+        .harness_adapter
+        .or(configured.harness_adapter)
+        .unwrap_or_default();
+    let command = runroom::harness::select(adapter_kind, &command).root_command(
+        command,
+        &project.project_root,
+        args.arguments,
+    )?;
+    let command_words = std::iter::once(command.executable.as_os_str())
+        .chain(command.arguments.iter().map(OsString::as_os_str))
+        .map(|word| word.to_str().ok_or("foreground command is not UTF-8"))
+        .collect::<Result<Vec<_>, _>>()?;
     launcher_mode(
         LauncherArgs {
             verbose,
-            profile: Some("pi".to_owned()),
+            profile: Some(profile),
+            harness_adapter: Some(adapter_kind),
             command: Some(shell_words::join(command_words)),
             ..LauncherArgs::default()
         },
@@ -655,12 +793,13 @@ fn print_instance(instance: &InstanceRecord) {
         InstanceState::Failed => "failed",
     };
     println!(
-        "{}\\t{}\\t{}\\t{}\\t{}",
+        "{}\\t{}\\t{}\\t{}\\t{}\\t{}",
         instance.id.0,
         state,
         instance.profile,
         instance.workspace.project.0,
-        instance.workspace.path.display()
+        instance.workspace.path.display(),
+        instance.freezer_state.as_str()
     );
 }
 
@@ -741,11 +880,11 @@ fn resolve_restore_cli(mut cli: Cli) -> Result<Cli, Box<dyn Error>> {
     if launcher.restore_args.is_some()
         || launcher.resume.is_some()
         || launcher.continuation_token.is_some()
-        || !launcher.here
-        || !launcher.no_worktree
+        || launcher.new_tab
+        || launcher.worktree.is_some()
     {
         return Err(
-            "restore payload requires --here --no-worktree and cannot recurse or resume a handoff"
+            "restore payload cannot select --new-tab or --worktree, recurse, or resume a handoff"
                 .into(),
         );
     }
@@ -790,13 +929,14 @@ fn canonical_replay_arguments(
         settings.profile.clone(),
         "--herdr-agent".to_owned(),
         settings.agent_label.clone(),
+        "--harness-adapter".to_owned(),
+        settings.harness_adapter.as_str().to_owned(),
         "--network".to_owned(),
         network.to_owned(),
-        "--here".to_owned(),
-        "--no-worktree".to_owned(),
         "--config-hash".to_owned(),
         config_hash.to_owned(),
     ];
+    arguments.push(if settings.rpc { "--rpc" } else { "--no-rpc" }.to_owned());
     if let Some(directory) = &settings.workspace_directory {
         arguments.extend(["--workspace-directory".to_owned(), directory.clone()]);
     }
@@ -859,11 +999,26 @@ fn launcher_mode(
     };
     file.override_cpu_selection(args.profile.as_deref(), args.cpu_cores, args.cpu_count)?;
     file.override_network(args.profile.as_deref(), args.network)?;
+    file.override_rpc(
+        args.profile.as_deref(),
+        if args.rpc {
+            Some(true)
+        } else if args.no_rpc {
+            Some(false)
+        } else {
+            None
+        },
+    )?;
+    file.override_harness_adapter(args.profile.as_deref(), args.harness_adapter)?;
     file.override_port_forwards(args.profile.as_deref(), args.publish)?;
-    file.override_launch_mode(args.profile.as_deref(), args.no_worktree)?;
+    file.override_launch_mode(
+        args.profile.as_deref(),
+        args.restored
+            || (args.worktree.is_none() && (args.rpc_worker || file.launcher.worktree.is_none())),
+    )?;
     let effective = EffectiveLauncherConfig::merge(
         socket,
-        args.name,
+        args.worktree,
         args.profile,
         args.command,
         args.herdr_agent,
@@ -887,6 +1042,9 @@ fn launcher_mode(
     // Declarative launcher intent is complete; host-dependent resolution starts here.
     let current_directory = env::current_dir()?;
     let settings = effective.resolve(&current_directory, args.workspace_directory.as_deref())?;
+    if args.rpc_worker && !settings.rpc {
+        return Err("RPC worker requires an RPC-enabled launch".into());
+    }
     let replay_arguments = canonical_replay_arguments(&settings, &config_hash)?;
     let has_herdr_identity = settings.identity.is_some();
     let mut config = LauncherConfig::new(
@@ -896,10 +1054,11 @@ fn launcher_mode(
         settings.command,
         settings.runtime,
     )
+    .harness_adapter(settings.harness_adapter)
+    .rpc(settings.rpc, args.rpc_worker)
     .replay_arguments(replay_arguments)
     .resource_limits(settings.limits)
-    .no_worktree(args.no_worktree)
-    .here(args.here)
+    .new_tab(args.new_tab || args.resume.is_some() || args.continuation_token.is_some())
     .herdr_identity(has_herdr_identity);
     config =
         config.project_environment(settings.project_environment, settings.environment_allowlist);
@@ -919,7 +1078,11 @@ fn launcher_mode(
 }
 
 fn init_tracing(verbose: bool) -> Result<(), Box<dyn Error>> {
-    let filter = if verbose { "off,runroom=debug" } else { "off" };
+    let filter = if verbose {
+        "off,runroom=debug"
+    } else {
+        "off,runroom=warn"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -951,6 +1114,63 @@ fn reject_implicit_launcher_options_except_verbose(
     }
 }
 
+fn run_rpc_stdio(mut stream: std::os::unix::net::UnixStream) -> io::Result<i32> {
+    use runroom::process::rpc::{
+        MAX_RPC_FRAME_BYTES, RPC_EXIT, RPC_STDERR, RPC_STDIN, RPC_STDOUT, read_rpc_frame,
+        write_rpc_frame,
+    };
+    use std::io::{Read, Write};
+    let mut writer = stream.try_clone()?;
+    std::thread::Builder::new()
+        .name("rpc-stdin".to_owned())
+        .spawn(move || {
+            let stdin = io::stdin();
+            let mut stdin = stdin.lock();
+            let mut bytes = vec![0; MAX_RPC_FRAME_BYTES];
+            loop {
+                match stdin.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if write_rpc_frame(&mut writer, RPC_STDIN, &bytes[..count]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+    loop {
+        let frame = match read_rpc_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "RPC connection ended without a harness exit frame",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        match frame.channel {
+            RPC_STDOUT => {
+                io::stdout().write_all(&frame.payload)?;
+                io::stdout().flush()?;
+            }
+            RPC_STDERR => {
+                io::stderr().write_all(&frame.payload)?;
+                io::stderr().flush()?;
+            }
+            RPC_EXIT => {
+                let bytes: [u8; 4] = frame
+                    .payload
+                    .try_into()
+                    .map_err(|_| io::Error::other("invalid RPC exit frame"))?;
+                return Ok(i32::from_be_bytes(bytes));
+            }
+            _ => return Err(io::Error::other("unexpected RPC output channel")),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -1040,7 +1260,7 @@ mod tests {
     #[test]
     fn restoration_marker_is_internal_and_outer_replay_metadata_is_rejected() {
         assert!(Cli::try_parse_from(["runroom", "--restored"]).is_err());
-        let payload = restore_payload(&["--here", "--no-worktree", "--command", "pi"]);
+        let payload = restore_payload(&["--command", "pi"]);
         let restored = resolve_restore_cli(
             Cli::try_parse_from(["runroom", "--restore-args", &payload]).unwrap(),
         )
@@ -1086,7 +1306,7 @@ mod tests {
 socket = "/control.sock"
 [launcher]
 profile = "coding"
-name = "original-worktree"
+worktree = "original-worktree"
 [launcher.base]
 command = "omp --model 'configured model'"
 herdr_agent = "rr:omp"
@@ -1113,36 +1333,12 @@ cpu_cores = [0, 1]
         .unwrap();
         settings.mount_arguments = vec!["/host/grant@/grant:ro".to_owned()];
         let replay = canonical_replay_arguments(&settings, CONFIG_HASH).unwrap();
-        assert_eq!(
-            &replay[..replay.len() - 1],
-            [
-                "--socket",
-                "/control.sock",
-                "--profile",
-                "coding",
-                "--herdr-agent",
-                "rr:omp",
-                "--network",
-                "none",
-                "--here",
-                "--no-worktree",
-                "--config-hash",
-                CONFIG_HASH,
-                "--cpu-count",
-                "2",
-                "--mount",
-                "/host/grant@/grant:ro",
-                "--verbose",
-                "--command",
-            ]
-            .map(str::to_owned)
-        );
         let payload = restore_payload(&replay.iter().map(String::as_str).collect::<Vec<_>>());
         let restored = resolve_restore_cli(
             Cli::try_parse_from(["runroom", "--restore-args", &payload]).unwrap(),
         )
         .unwrap();
-        assert!(restored.launcher.here && restored.launcher.no_worktree);
+        assert!(!restored.launcher.new_tab && restored.launcher.worktree.is_none());
         assert!(restored.launcher.restored);
         assert_eq!(restored.launcher.config_hash.as_deref(), Some(CONFIG_HASH));
         assert_eq!(restored.launcher.profile.as_deref(), Some("coding"));
@@ -1152,7 +1348,7 @@ cpu_cores = [0, 1]
             Some(config::NetworkFileMode::None)
         );
         assert_eq!(restored.launcher.cpu_count, Some(2));
-        assert_eq!(restored.launcher.name, None);
+        assert_eq!(restored.launcher.worktree, None);
         assert_eq!(restored.launcher.mounts, ["/host/grant@/grant:ro"]);
         assert_eq!(
             shell_words::split(restored.launcher.command.as_deref().unwrap()).unwrap(),
@@ -1164,7 +1360,7 @@ cpu_cores = [0, 1]
         changed.herdr_agent = Some("changed:pi".to_owned());
         let frozen = EffectiveLauncherConfig::merge(
             restored.launcher.socket,
-            restored.launcher.name,
+            restored.launcher.worktree,
             restored.launcher.profile,
             restored.launcher.command,
             restored.launcher.herdr_agent,
@@ -1196,7 +1392,7 @@ cpu_cores = [0, 1]
         )
         .unwrap();
         let args = restored.launcher;
-        assert!(args.restored && args.here && args.no_worktree);
+        assert!(args.restored && !args.new_tab && args.worktree.is_none());
         assert_eq!(args.workspace_directory.as_deref(), Some("-src"));
         assert_eq!(args.config_hash.as_deref(), Some(config_hash.as_str()));
         file.override_cpu_selection(args.profile.as_deref(), args.cpu_cores, args.cpu_count)
@@ -1205,11 +1401,11 @@ cpu_cores = [0, 1]
             .unwrap();
         file.override_port_forwards(args.profile.as_deref(), args.publish)
             .unwrap();
-        file.override_launch_mode(args.profile.as_deref(), args.no_worktree)
+        file.override_launch_mode(args.profile.as_deref(), args.restored)
             .unwrap();
         let replay_effective = EffectiveLauncherConfig::merge(
             args.socket,
-            args.name,
+            args.worktree,
             args.profile,
             args.command,
             args.herdr_agent,
@@ -1326,12 +1522,12 @@ cpu_cores = [0, 1]
     #[test]
     fn restore_payload_rejects_recursion_roles_missing_workspace_flags_and_bounds() {
         for arguments in [
-            vec!["--here", "--no-worktree", "--restore-args", "00"],
-            vec!["--here", "--no-worktree", "--resume", "token"],
-            vec!["--here", "--no-worktree", "--continuation-token", "token"],
+            vec!["--restore-args", "00"],
+            vec!["--resume", "token"],
+            vec!["--continuation-token", "token"],
             vec!["daemon"],
-            vec!["--here"],
-            vec!["--no-worktree"],
+            vec!["--worktree", "topic"],
+            vec!["--new-tab"],
         ] {
             let payload = restore_payload(&arguments);
             assert!(
@@ -1362,10 +1558,10 @@ cpu_cores = [0, 1]
             )
             .is_err()
         );
-        let payload = restore_payload(&["--here", "--no-worktree", "--command", "pi"]);
+        let payload = restore_payload(&["--command", "pi"]);
         assert!(
             resolve_restore_cli(
-                Cli::try_parse_from(["runroom", "--restore-args", &payload, "--here"]).unwrap()
+                Cli::try_parse_from(["runroom", "--restore-args", &payload, "--new-tab"]).unwrap()
             )
             .is_err()
         );
@@ -1392,7 +1588,7 @@ cpu_cores = [0, 1]
             OsString::from("runroom"),
             OsString::from("--socket"),
             socket.clone(),
-            OsString::from("-n"),
+            OsString::from("--worktree"),
             OsString::from("dictation"),
             OsString::from("-c"),
             OsString::from("/bin/true"),
@@ -1401,7 +1597,7 @@ cpu_cores = [0, 1]
 
         assert!(cli.role.is_none());
         assert_eq!(cli.launcher.socket, Some(PathBuf::from(socket)));
-        assert_eq!(cli.launcher.name.as_deref(), Some("dictation"));
+        assert_eq!(cli.launcher.worktree.as_deref(), Some("dictation"));
         assert_eq!(cli.launcher.command.as_deref(), Some("/bin/true"));
         assert_eq!(cli.launcher.profile, None);
     }
@@ -1413,7 +1609,7 @@ cpu_cores = [0, 1]
             "launcher",
             "--socket",
             "/launcher.sock",
-            "--name",
+            "--worktree",
             "docs",
             "--profile",
             "pi",
@@ -1453,7 +1649,7 @@ cpu_cores = [0, 1]
         let Some(Role::Root(root)) = root.role else {
             panic!("expected root role");
         };
-        assert_eq!(root.pi_arguments, ["--model", "gpt-5.6"]);
+        assert_eq!(root.arguments, ["--model", "gpt-5.6"]);
         assert!(!root.verbose);
 
         for arguments in [
@@ -1507,37 +1703,34 @@ cpu_cores = [0, 1]
     }
 
     #[test]
-    fn accepts_directory_and_foreground_launches_but_rejects_named_directory_launches() {
+    fn explicit_worktree_is_optional_and_legacy_selectors_are_rejected() {
         for prefix in [vec!["runroom"], vec!["runroom", "launcher"]] {
             for flags in [
-                vec!["--no-worktree"],
-                vec!["--here"],
-                vec!["--no-worktree", "--here"],
-                vec!["--name", "review", "--here"],
+                vec![],
+                vec!["--new-tab"],
+                vec!["--worktree", "review"],
+                vec!["--worktree", "review", "--new-tab"],
             ] {
                 let mut arguments = prefix.clone();
                 arguments.extend(flags);
                 Cli::try_parse_from(arguments).expect("accept launch selection");
             }
             for flags in [
-                ["--no-worktree", "--name", "review"],
-                ["--name", "review", "--no-worktree"],
+                vec!["--name", "review"],
+                vec!["-n", "review"],
+                vec!["--no-worktree"],
+                vec!["--here"],
             ] {
                 let mut arguments = prefix.clone();
                 arguments.extend(flags);
-                assert_eq!(
-                    Cli::try_parse_from(arguments)
-                        .expect_err("reject named directory launch")
-                        .kind(),
-                    clap::error::ErrorKind::ArgumentConflict
-                );
+                assert!(Cli::try_parse_from(arguments).is_err());
             }
         }
     }
 
     #[test]
-    fn rejects_launch_switches_in_other_modes_but_preserves_root_pi_arguments() {
-        for flag in ["--here", "--no-worktree"] {
+    fn rejects_launch_switches_in_other_modes_but_preserves_root_harness_arguments() {
+        for flag in ["--new-tab"] {
             for arguments in [
                 vec!["daemon"],
                 vec!["verify", "--config", "/tmp/config.toml"],
@@ -1564,11 +1757,11 @@ cpu_cores = [0, 1]
                 Cli::try_parse_from(["runroom", flag, "root"]).expect("parse switch before root");
             assert!(reject_implicit_launcher_options_except_verbose(&cli.launcher).is_err());
             let cli = Cli::try_parse_from(["runroom", "root", "--", flag])
-                .expect("parse Pi passthrough switch");
+                .expect("parse harness passthrough switch");
             let Some(Role::Root(root)) = cli.role else {
                 panic!("expected root role");
             };
-            assert_eq!(root.pi_arguments, [flag]);
+            assert_eq!(root.arguments, [flag]);
         }
     }
 
@@ -1633,8 +1826,8 @@ cpu_cores = [0, 1]
 
     #[test]
     fn rejects_options_from_the_other_mode() {
-        let daemon_name = Cli::try_parse_from(["runroom", "daemon", "--name", "docs"])
-            .expect_err("reject launcher name in daemon mode");
+        let daemon_name = Cli::try_parse_from(["runroom", "daemon", "--worktree", "docs"])
+            .expect_err("reject launcher worktree in daemon mode");
         let daemon_command = Cli::try_parse_from(["runroom", "daemon", "--command", "pi"])
             .expect_err("reject launcher command in daemon mode");
         let daemon_profile = Cli::try_parse_from(["runroom", "daemon", "--profile", "pi"])

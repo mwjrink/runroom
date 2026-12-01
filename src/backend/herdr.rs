@@ -53,15 +53,6 @@ pub struct HerdrTab {
     pub pane: String,
     pub workspace: String,
 }
-/// A Herdr workspace explicitly associated with one Git checkout.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HerdrWorktreeWorkspace {
-    pub workspace_id: String,
-    pub bootstrap_tab_id: String,
-    pub root_pane: HerdrPane,
-    pub checkout_path: PathBuf,
-    pub already_open: bool,
-}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct HerdrRemoteError {
@@ -180,76 +171,6 @@ impl NativeHerdrBackend {
             return Err(HerdrError::InvalidResult);
         }
         Ok(pane)
-    }
-    /// Open or reuse the Herdr workspace attached to one existing Git worktree.
-    pub(crate) fn open_worktree(
-        &self,
-        primary_checkout: &Path,
-        checkout: &Path,
-        label: &str,
-    ) -> Result<HerdrWorktreeWorkspace, HerdrError> {
-        let primary_checkout = primary_checkout
-            .to_str()
-            .ok_or(HerdrError::InvalidInput("primary checkout"))?;
-        let checkout = checkout
-            .to_str()
-            .ok_or(HerdrError::InvalidInput("worktree checkout"))?;
-        if !Path::new(primary_checkout).is_absolute() || !Path::new(checkout).is_absolute() {
-            return Err(HerdrError::InvalidInput("worktree checkout"));
-        }
-        validate_text(primary_checkout, MAX_PATH_BYTES, "primary checkout", false)?;
-        validate_text(checkout, MAX_PATH_BYTES, "worktree checkout", false)?;
-        validate_text(label, MAX_LABEL_BYTES, "workspace label", false)?;
-        let result: WorktreeOpenedResult = self.request(
-            "worktree.open",
-            &WorktreeOpenParams {
-                cwd: primary_checkout,
-                path: checkout,
-                label,
-                focus: true,
-            },
-            self.timeout,
-        )?;
-        if result.kind != "worktree_opened"
-            || result.workspace.label != label
-            || result.tab.workspace_id != result.workspace.workspace_id
-            || result.worktree.open_workspace_id.as_deref()
-                != Some(result.workspace.workspace_id.as_str())
-        {
-            return Err(HerdrError::InvalidResult);
-        }
-        let root_pane = result.root_pane.into_public()?;
-        if root_pane.workspace_id != result.workspace.workspace_id
-            || root_pane.tab_id != result.tab.tab_id
-        {
-            return Err(HerdrError::InvalidResult);
-        }
-        let checkout_path = PathBuf::from(result.worktree.path)
-            .canonicalize()
-            .map_err(|_| HerdrError::InvalidResult)?;
-        let expected_path = PathBuf::from(checkout)
-            .canonicalize()
-            .map_err(|_| HerdrError::InvalidInput("worktree checkout"))?;
-        if checkout_path != expected_path {
-            return Err(HerdrError::InvalidResult);
-        }
-        Ok(HerdrWorktreeWorkspace {
-            workspace_id: result.workspace.workspace_id,
-            bootstrap_tab_id: result.tab.tab_id,
-            root_pane,
-            checkout_path,
-            already_open: result.already_open,
-        })
-    }
-
-    /// Create a focused, empty tab for a routed foreground launch.
-    pub(crate) fn create_launch_tab(
-        &self,
-        workspace_id: &str,
-        host_cwd: &Path,
-        label: &str,
-    ) -> Result<HerdrTab, HerdrError> {
-        self.create_tab(Some(workspace_id), host_cwd, label, &BTreeMap::new(), true)
     }
 
     /// Create a tab in the default session's selected workspace, without Git routing.
@@ -578,38 +499,6 @@ impl RemoteErrorWire {
         }
         Ok(HerdrRemoteError { code: self.code })
     }
-}
-
-#[derive(Serialize)]
-struct WorktreeOpenParams<'a> {
-    cwd: &'a str,
-    path: &'a str,
-    label: &'a str,
-    focus: bool,
-}
-
-#[derive(Deserialize)]
-struct WorktreeOpenedResult {
-    #[serde(rename = "type")]
-    kind: String,
-    workspace: WorkspaceWire,
-    tab: TabWire,
-    root_pane: PaneWire,
-    worktree: WorktreeWire,
-    already_open: bool,
-}
-
-#[derive(Deserialize)]
-struct WorkspaceWire {
-    workspace_id: String,
-    label: String,
-}
-
-#[derive(Deserialize)]
-struct WorktreeWire {
-    path: String,
-    #[serde(default)]
-    open_workspace_id: Option<String>,
 }
 
 #[derive(Serialize)]

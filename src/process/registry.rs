@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{ScopeHandle, ScopeState};
 use crate::model::{
-    ActivityState, ActivityUpdate, AgentSession, HerdrContext, InstanceId, InstanceRecord,
+    ActivityState, ActivityUpdate, FreezerState, HerdrContext, InstanceId, InstanceRecord,
     InstanceState, ProcessId, ProjectId, ResolvedWorkspace, ResourceLimits, WorkspaceName,
     WorkspaceOrigin, WorkspaceSelection, WorkspaceSupportMount,
 };
@@ -269,13 +269,23 @@ impl InstanceRegistry {
         Ok(Some(result))
     }
 
+    pub(super) fn observe_scope(
+        &mut self,
+        id: &InstanceId,
+        observation: (ScopeState, FreezerState),
+    ) -> io::Result<Option<InstanceRecord>> {
+        self.update(id, |record| {
+            apply_scope_observation(record, observation, now_ms());
+        })
+    }
+
     pub(super) fn reconcile<F>(
         &mut self,
         managed: &[ScopeHandle],
         mut inspect: F,
     ) -> io::Result<Vec<ScopeHandle>>
     where
-        F: FnMut(&ScopeHandle) -> io::Result<ScopeState>,
+        F: FnMut(&ScopeHandle) -> io::Result<(ScopeState, FreezerState)>,
     {
         // The list is only an orphan candidate snapshot. Launch registration may
         // have happened after it was observed, so inspect every recorded handle.
@@ -291,11 +301,8 @@ impl InstanceRegistry {
             .collect();
         let now = now_ms();
         for record in self.records.values_mut() {
-            let state = inspect(&ScopeHandle(record.scope_handle.clone()))?.into();
-            if record.state != state {
-                record.state = state;
-                record.updated_at_ms = now;
-            }
+            let observation = inspect(&ScopeHandle(record.scope_handle.clone()))?;
+            apply_scope_observation(record, observation, now);
         }
         self.persist()?;
         Ok(orphans)
@@ -358,6 +365,33 @@ impl InstanceRegistry {
     }
 }
 
+fn apply_scope_observation(
+    record: &mut InstanceRecord,
+    (scope_state, freezer_state): (ScopeState, FreezerState),
+    now: u64,
+) {
+    // StopUnit queues a job before ActiveState necessarily changes. Retain the
+    // stop request until systemd observes it completing, rather than reopening
+    // the instance to freeze/thaw controls during that gap.
+    let state = if record.state == InstanceState::Stopping
+        && matches!(scope_state, ScopeState::Starting | ScopeState::Active)
+    {
+        InstanceState::Stopping
+    } else {
+        scope_state.into()
+    };
+    let freezer_state = if matches!(scope_state, ScopeState::Inactive | ScopeState::Failed) {
+        FreezerState::Thawed
+    } else {
+        freezer_state
+    };
+    if record.state != state || record.freezer_state != freezer_state {
+        record.state = state;
+        record.freezer_state = freezer_state;
+        record.updated_at_ms = now;
+    }
+}
+
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -400,6 +434,8 @@ struct StoredInstance {
     limits: StoredLimits,
     leader: u32,
     state: StoredInstanceState,
+    #[serde(default)]
+    freezer_state: FreezerState,
     activity: Option<StoredActivity>,
     #[serde(default, alias = "multiplexer")]
     herdr: Option<StoredHerdr>,
@@ -478,7 +514,7 @@ struct StoredActivity {
     state: StoredActivityState,
     message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    session: Option<AgentSession>,
+    session: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -507,6 +543,7 @@ impl From<&InstanceRecord> for StoredInstance {
             },
             leader: record.leader.0.get(),
             state: record.state.into(),
+            freezer_state: record.freezer_state,
             activity: record.activity.as_ref().map(StoredActivity::from),
             herdr: record.herdr.as_ref().map(StoredHerdr::from),
             _legacy_agent: None,
@@ -552,10 +589,9 @@ impl TryFrom<StoredInstance> for InstanceRecord {
             || record.activity.as_ref().is_some_and(|activity| {
                 activity.message.as_ref().is_some_and(|value| {
                     value.len() > 4 * 1024 || value.chars().any(char::is_control)
-                }) || activity
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| crate::transport::validate_session(session).is_err())
+                }) || activity.session.as_ref().is_some_and(|session| {
+                    crate::transport::validate_harness_metadata(session).is_err()
+                })
             })
             || record.herdr.as_ref().is_some_and(|context| {
                 [
@@ -589,6 +625,7 @@ impl TryFrom<StoredInstance> for InstanceRecord {
             limits,
             leader: ProcessId(leader),
             state: record.state.into(),
+            freezer_state: record.freezer_state,
             activity: record.activity.map(ActivityUpdate::from),
             herdr: record.herdr.map(HerdrContext::from),
             created_at_ms: record.created_at_ms,
@@ -803,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn durable_replay_and_root_session_survive_registry_reload() {
+    fn durable_replay_and_harness_metadata_survive_registry_reload() {
         let fixture = TestRegistry::new("durable-replay");
         let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
         let mut launched = record(1, InstanceState::Running);
@@ -820,8 +857,6 @@ mod tests {
             "none",
             "--cpu-cores",
             "1,3",
-            "--here",
-            "--no-worktree",
             "--mount",
             "/source@/target:rw",
             "--command",
@@ -833,15 +868,154 @@ mod tests {
         launched.activity = Some(ActivityUpdate {
             state: ActivityState::Idle,
             message: Some("ready".to_owned()),
-            session: Some(AgentSession {
-                agent: crate::model::SessionAgent::Omp,
-                reference: "/absolute/session's file.json".to_owned(),
-            }),
+            session: Some(serde_json::json!({
+                "arguments": ["--document", "/absolute/document's file.json"],
+            })),
         });
         registry.insert(launched.clone()).unwrap();
         drop(registry);
         let restored = InstanceRegistry::load(fixture.path()).unwrap();
         assert_eq!(restored.get(&launched.id), Some(&launched));
+    }
+
+    #[test]
+    fn freezer_states_persist_independently_of_lifecycle_and_activity() {
+        let fixture = TestRegistry::new("freezer-persistence");
+        let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
+        let mut instance = record(1, InstanceState::Running);
+        instance.activity = Some(ActivityUpdate {
+            state: ActivityState::Blocked,
+            message: Some("awaiting approval".to_owned()),
+            session: None,
+        });
+        registry.insert(instance.clone()).unwrap();
+        for freezer_state in [
+            FreezerState::Freezing,
+            FreezerState::Frozen,
+            FreezerState::Thawing,
+            FreezerState::Thawed,
+        ] {
+            let observed = registry
+                .observe_scope(&instance.id, (ScopeState::Active, freezer_state))
+                .unwrap()
+                .unwrap();
+            assert_eq!(observed.state, InstanceState::Running);
+            assert_eq!(observed.freezer_state, freezer_state);
+            assert_eq!(observed.activity, instance.activity);
+            assert_eq!(
+                InstanceRegistry::load(fixture.path())
+                    .unwrap()
+                    .get(&instance.id),
+                Some(&observed)
+            );
+        }
+    }
+
+    #[test]
+    fn restart_reconciliation_observes_external_freeze_and_thaw_without_losing_activity() {
+        let fixture = TestRegistry::new("freezer-reconcile");
+        let mut instance = record(1, InstanceState::Running);
+        instance.freezer_state = FreezerState::Frozen;
+        instance.activity = Some(ActivityUpdate {
+            state: ActivityState::Idle,
+            message: Some("ready".to_owned()),
+            session: None,
+        });
+        let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
+        registry.insert(instance.clone()).unwrap();
+        for freezer_state in [FreezerState::Thawed, FreezerState::Frozen] {
+            let mut restarted = InstanceRegistry::load(fixture.path()).unwrap();
+            restarted
+                .reconcile(&[], |_| Ok((ScopeState::Active, freezer_state)))
+                .unwrap();
+            let restored = InstanceRegistry::load(fixture.path()).unwrap();
+            let observed = restored.get(&instance.id).unwrap();
+            assert_eq!(observed.state, InstanceState::Running);
+            assert_eq!(observed.freezer_state, freezer_state);
+            assert_eq!(observed.activity, instance.activity);
+            assert!(observed.updated_at_ms > instance.updated_at_ms);
+        }
+    }
+
+    #[test]
+    fn absent_or_inactive_scopes_clear_a_stored_freeze() {
+        for (scope_state, expected) in [
+            (ScopeState::Inactive, InstanceState::Exited),
+            (ScopeState::Failed, InstanceState::Failed),
+        ] {
+            let fixture = TestRegistry::new("inactive-freezer");
+            let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
+            let mut instance = record(1, InstanceState::Running);
+            instance.freezer_state = FreezerState::Frozen;
+            registry.insert(instance.clone()).unwrap();
+            registry
+                .reconcile(&[], |_| Ok((scope_state, FreezerState::Frozen)))
+                .unwrap();
+            let restored = InstanceRegistry::load(fixture.path()).unwrap();
+            let observed = restored.get(&instance.id).unwrap();
+            assert_eq!(observed.state, expected);
+            assert_eq!(observed.freezer_state, FreezerState::Thawed);
+        }
+    }
+
+    #[test]
+    fn registries_without_freezer_state_load_thawed() {
+        for version in [1, 2] {
+            let fixture = TestRegistry::new("legacy-freezer");
+            let instance = record(1, InstanceState::Running);
+            let mut stored = serde_json::to_value(StoredInstance::from(&instance)).unwrap();
+            stored.as_object_mut().unwrap().remove("freezer_state");
+            fs::write(
+                fixture.path(),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": version, "instances": [stored],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                InstanceRegistry::load(fixture.path())
+                    .unwrap()
+                    .get(&instance.id),
+                Some(&instance)
+            );
+        }
+    }
+
+    #[test]
+    fn v2_provider_session_records_remain_readable_as_private_metadata() {
+        let mut original = record(1, InstanceState::Running);
+        original.activity = Some(ActivityUpdate {
+            state: ActivityState::Idle,
+            message: None,
+            session: Some(serde_json::json!({
+                "agent": "pi", "reference": "/existing/session.json",
+            })),
+        });
+        let value = serde_json::to_value(StoredInstance::from(&original)).unwrap();
+        assert_eq!(value["activity"]["session"]["agent"], "pi");
+        let stored: StoredInstance = serde_json::from_value(value).unwrap();
+        assert_eq!(InstanceRecord::try_from(stored).unwrap(), original);
+    }
+
+    #[test]
+    fn stored_harness_metadata_rejects_nonobjects_and_serialized_excess() {
+        let mut original = record(1, InstanceState::Running);
+        original.activity = Some(ActivityUpdate {
+            state: ActivityState::Idle,
+            message: None,
+            session: None,
+        });
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!({"custom": "x".repeat(16 * 1024)}),
+        ] {
+            let mut value = serde_json::to_value(StoredInstance::from(&original)).unwrap();
+            value["activity"]["session"] = invalid;
+            let stored: StoredInstance = serde_json::from_value(value).unwrap();
+            assert!(InstanceRecord::try_from(stored).is_err());
+        }
     }
 
     #[test]
@@ -877,6 +1051,29 @@ mod tests {
     }
 
     #[test]
+    fn queued_stop_stays_stopping_while_systemd_still_reports_active() {
+        let fixture = TestRegistry::new("queued-stop");
+        let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
+        let instance = record(1, InstanceState::Stopping);
+        registry.insert(instance.clone()).unwrap();
+        registry
+            .reconcile(&[], |_| Ok((ScopeState::Active, FreezerState::Frozen)))
+            .unwrap();
+        let pending = registry.get(&instance.id).unwrap();
+        assert_eq!(pending.state, InstanceState::Stopping);
+        assert_eq!(pending.freezer_state, FreezerState::Frozen);
+        assert!(registry.has_active_workspace(&instance.workspace.path));
+        registry
+            .observe_scope(&instance.id, (ScopeState::Inactive, FreezerState::Frozen))
+            .unwrap();
+        let restored = InstanceRegistry::load(fixture.path()).unwrap();
+        let stopped = restored.get(&instance.id).unwrap();
+        assert_eq!(stopped.state, InstanceState::Exited);
+        assert_eq!(stopped.freezer_state, FreezerState::Thawed);
+        assert!(!restored.has_active_workspace(&instance.workspace.path));
+    }
+
+    #[test]
     fn stale_scope_snapshot_cannot_exit_a_new_live_registration() {
         let fixture = TestRegistry::new("stale-snapshot");
         let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
@@ -886,7 +1083,7 @@ mod tests {
         let orphans = registry
             .reconcile(&stale_snapshot, |handle| {
                 assert_eq!(handle.0, launched.scope_handle);
-                Ok(ScopeState::Active)
+                Ok((ScopeState::Active, FreezerState::Thawed))
             })
             .unwrap();
         assert_eq!(orphans, []);
@@ -991,7 +1188,9 @@ mod tests {
             fs::write(fixture.path(), bytes).unwrap();
             fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o600)).unwrap();
             let mut registry = InstanceRegistry::load(fixture.path()).unwrap();
-            let orphans = registry.reconcile(&[], |_| Ok(ScopeState::Active)).unwrap();
+            let orphans = registry
+                .reconcile(&[], |_| Ok((ScopeState::Active, FreezerState::Thawed)))
+                .unwrap();
             assert_eq!(orphans, []);
             let restarted = InstanceRegistry::load(fixture.path()).unwrap();
             assert_eq!(restarted.get(&instance.id), Some(&instance));
@@ -1094,6 +1293,7 @@ mod tests {
             limits: ResourceLimits::default(),
             leader: ProcessId(NonZeroU32::new(1).expect("nonzero")),
             state,
+            freezer_state: FreezerState::Thawed,
             activity: None,
             herdr: None,
             created_at_ms: id as u64,

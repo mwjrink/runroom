@@ -91,6 +91,38 @@ impl GitWorkspaceBackend {
         }
     }
 
+    /// Find an existing branch checkout without creating a branch or worktree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid repositories or names, missing or ambiguous
+    /// checkouts, or a checkout directory that is no longer accessible.
+    pub fn existing_worktree(
+        current_directory: &Path,
+        name: &WorkspaceName,
+    ) -> Result<PathBuf, GitWorkspaceError> {
+        let project = Self::discover(current_directory, false)?;
+        validate_branch(&project.primary_path, &name.0)?;
+        let branch = format!("refs/heads/{}", name.0);
+        let mut matches = project
+            .worktrees
+            .iter()
+            .filter(|worktree| worktree.branch.as_deref() == Some(branch.as_str()));
+        let worktree = matches
+            .next()
+            .ok_or_else(|| GitWorkspaceError::WorkspaceNotFound(name.0.clone()))?;
+        if matches.next().is_some() {
+            return Err(GitWorkspaceError::AmbiguousWorkspace(name.0.clone()));
+        }
+        worktree
+            .path
+            .canonicalize()
+            .map_err(|source| GitWorkspaceError::Io {
+                context: "canonicalize existing worktree",
+                source,
+            })
+    }
+
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -1330,6 +1362,57 @@ mod tests {
         successful_git(&primary, &["add", "tracked"]);
         successful_git(&primary, &["commit", "--quiet", "-m", "initial"]);
         primary
+    }
+
+    #[test]
+    fn resolve_finds_existing_checkout_from_either_tree_without_creating_missing_targets() {
+        let test = TestDirectory::new("resolve");
+        let primary = repository(&test);
+        let checkout = test.0.join("checkout with spaces");
+        successful_git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "modelrouter",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let nested = checkout.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let name = WorkspaceName("modelrouter".to_owned());
+        for directory in [&primary, &nested] {
+            assert_eq!(
+                GitWorkspaceBackend::existing_worktree(directory, &name).unwrap(),
+                checkout.canonicalize().unwrap()
+            );
+        }
+        successful_git(&primary, &["branch", "not-checked-out"]);
+        let refs = git_stdout(&primary, [OsStr::new("show-ref")]).unwrap();
+        let worktrees = git_stdout(
+            &primary,
+            ["worktree", "list", "--porcelain"].map(OsStr::new),
+        )
+        .unwrap();
+        for name in ["not-checked-out", "missing"] {
+            assert!(matches!(
+                GitWorkspaceBackend::existing_worktree(&primary, &WorkspaceName(name.to_owned())),
+                Err(GitWorkspaceError::WorkspaceNotFound(_))
+            ));
+        }
+        assert_eq!(
+            git_stdout(&primary, [OsStr::new("show-ref")]).unwrap(),
+            refs
+        );
+        assert_eq!(
+            git_stdout(
+                &primary,
+                ["worktree", "list", "--porcelain"].map(OsStr::new)
+            )
+            .unwrap(),
+            worktrees
+        );
     }
 
     #[test]

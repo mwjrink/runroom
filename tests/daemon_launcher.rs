@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use runroom::backend::{ScopeBackend, ScopeState, SystemdScopeBackend};
 use runroom::model::{ProcessId, StopMode};
+use runroom::protocol::CONTROL_WIRE_VERSION;
 use serde_json::Value;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -45,7 +46,8 @@ fn daemon_requires_the_exact_application_version_including_patch_and_suffixes() 
     ] {
         let mut stream = UnixStream::connect(&fixture.socket).expect("connect mismatch client");
         stream.set_read_timeout(Some(WAIT_LIMIT)).unwrap();
-        let payload = [b"RRM\x02\x01".as_slice(), version.as_bytes()].concat();
+        let header = [b'R', b'R', b'M', CONTROL_WIRE_VERSION, 1];
+        let payload = [header.as_slice(), version.as_bytes()].concat();
         stream
             .write_all(&u32::try_from(payload.len()).unwrap().to_be_bytes())
             .unwrap();
@@ -60,7 +62,7 @@ fn daemon_requires_the_exact_application_version_including_patch_and_suffixes() 
             .expect("read daemon rejection");
         assert_eq!(
             &hello[..6],
-            b"RRM\x02\x02\x01",
+            &[b'R', b'R', b'M', CONTROL_WIRE_VERSION, 2, 1],
             "accepted mismatched version {version}"
         );
         assert_eq!(&hello[6..], application_version.as_bytes());
@@ -224,14 +226,13 @@ fn isolated_daemons_and_owner_restart_preserve_each_others_live_instances() {
     let second = GitFixture::new();
     let mut first_daemon = ChildGuard::spawn(&first.socket, &first.workspaces, false);
     wait_for_socket(&mut first_daemon, &first.socket);
-    let (mut first_foreground, first_probe) = start_foreground(&first, &first.repository, false);
+    let (mut first_foreground, first_probe) = start_foreground(&first, &first.repository);
     let first_client = runroom::HostClient::new(&first.socket);
     let first_record = first_client.list_instances(None, 100).unwrap().remove(0);
 
     let mut second_daemon = ChildGuard::spawn(&second.socket, &second.workspaces, false);
     wait_for_socket(&mut second_daemon, &second.socket);
-    let (mut second_foreground, second_probe) =
-        start_foreground(&second, &second.repository, false);
+    let (mut second_foreground, second_probe) = start_foreground(&second, &second.repository);
     let second_client = runroom::HostClient::new(&second.socket);
     let second_record = second_client.list_instances(None, 100).unwrap().remove(0);
     let first_backend =
@@ -322,7 +323,7 @@ fn omitted_scalar_limits_reach_systemd_and_the_durable_registry() {
     fs::write(config, contents).unwrap();
     let mut daemon = ChildGuard::spawn(&fixture.socket, &fixture.workspaces, false);
     wait_for_socket(&mut daemon, &fixture.socket);
-    let (mut foreground, _) = start_foreground(&fixture, &fixture.repository, false);
+    let (mut foreground, _) = start_foreground(&fixture, &fixture.repository);
     let client = runroom::HostClient::new(&fixture.socket);
     let record = client.list_instances(None, 100).unwrap().remove(0);
     assert_eq!(record.limits.memory_max_bytes, Some(268_435_456));
@@ -365,7 +366,7 @@ fn omitted_scalar_limits_reach_systemd_and_the_durable_registry() {
 }
 
 #[test]
-fn verbose_primary_launch_preserves_native_arguments() {
+fn verbose_default_launch_preserves_exact_directory_and_native_arguments() {
     let fixture = GitFixture::new();
     let nested = fixture.repository.join("nested/path");
     fs::create_dir_all(&nested).expect("create nested directory");
@@ -375,12 +376,12 @@ fn verbose_primary_launch_preserves_native_arguments() {
 
     let (launcher_pid, launcher) = run_probe(&fixture, &nested, None, true, &arguments);
 
-    assert_output_succeeded("primary launcher", &launcher);
+    assert_output_succeeded("exact-directory launcher", &launcher);
     let probe = probe_output(&launcher);
     assert_eq!(probe["pid"].as_u64(), Some(u64::from(launcher_pid)));
     assert_eq!(
         probe["cwd"].as_str(),
-        Some(fixture.repository.to_str().expect("UTF-8 fixture path"))
+        Some(nested.to_str().expect("UTF-8 fixture path"))
     );
     assert_eq!(
         probe["arg_hex"],
@@ -391,12 +392,11 @@ fn verbose_primary_launch_preserves_native_arguments() {
         ])
     );
     let stderr = String::from_utf8_lossy(&launcher.stderr);
-    assert!(stderr.contains("workspace=\"primary\""));
-    assert!(stderr.contains(&format!("workspace={}", fixture.repository.display())));
-    assert!(stderr.contains("origin=Primary"));
+    assert!(stderr.contains(&format!("workspace={}", nested.display())));
+    assert!(stderr.contains("origin=Directory"));
     assert!(stderr.contains("launcher executing foreground command"));
 
-    assert_output_succeeded("primary daemon", &daemon.wait_for_exit());
+    assert_output_succeeded("exact-directory daemon", &daemon.wait_for_exit());
     assert!(!fixture.socket.exists(), "daemon should remove its socket");
 }
 
@@ -406,7 +406,7 @@ fn bubblewrap_exec_uses_sandbox_workspace_and_network_namespace() {
     let config_path = fixture.config_home.join("runroom/config.toml");
     fs::write(
         &config_path,
-        "runtime = 'bubblewrap'\n\n[launcher]\nprofile = 'sandbox'\n\n[launcher.profiles.sandbox]\nnetwork = 'none'\nbind_mounts = [\n  { source = '@workspace', destination = '/workspace', access = 'rw' },\n]\n",
+        "runtime = 'bubblewrap'\n\n[launcher.base]\nbind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }]\n\n[launcher]\nprofile = 'sandbox'\n\n[launcher.profiles.sandbox]\nnetwork = 'none'\nbind_mounts = [\n  { source = '@workspace', destination = '/workspace', access = 'rw' },\n]\n",
     )
     .expect("write Bubblewrap profile");
     let host_network_namespace = fs::metadata("/proc/self/ns/net")
@@ -476,6 +476,8 @@ network = 'none'
 environment = ['PATH', 'RUNROOM_BASE_HOST']
 set_environment = {{ RUNROOM_BASE_LITERAL = 'base literal', RUNROOM_OVERRIDE = 'base value' }}
 bind_mounts = [
+  {{ source = '/usr', access = 'ro' }},
+  {{ source = '/etc', access = 'ro' }},
   {{ source = '@workspace', destination = '/workspace', access = 'rw' }},
   {{ source = {:?}, destination = '/inherited', access = 'ro' }},
   {{ source = {:?}, destination = '/replaced', access = 'ro' }},
@@ -558,7 +560,7 @@ fn cli_cpu_override_replaces_the_inherited_default_selection() {
         fs::write(
             fixture.config_home.join("runroom/config.toml"),
             format!(
-                "runtime = 'bubblewrap'\n[launcher.base]\nnetwork = 'none'\n{inherited_selection}\nbind_mounts = [{{ source = '@workspace', destination = '/workspace', access = 'rw' }}]\n[launcher.profiles.default]\n"
+                "runtime = 'bubblewrap'\n[launcher.base]\nnetwork = 'none'\n{inherited_selection}\nbind_mounts = [{{ source = '/usr', access = 'ro' }}, {{ source = '/etc', access = 'ro' }}, {{ source = '@workspace', destination = '/workspace', access = 'rw' }}]\n[launcher.profiles.default]\n"
             ),
         )
         .expect("write inherited CPU selection");
@@ -595,7 +597,7 @@ fn cli_cpu_override_replaces_the_inherited_default_selection() {
 fn launch_mounts_enforce_read_only_and_write_through_explicit_destinations() {
     let fixture = GitFixture::new();
     let config_path = fixture.config_home.join("runroom/config.toml");
-    let config = "runtime = 'bubblewrap'\n[launcher]\nprofile = 'sandbox'\n[launcher.profiles.sandbox]\nbind_mounts = [{ source = '@workspace', destination = '/workspace', access = 'rw' }]\n";
+    let config = "runtime = 'bubblewrap'\n[launcher.base]\nbind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }]\n[launcher]\nprofile = 'sandbox'\n[launcher.profiles.sandbox]\nbind_mounts = [{ source = '@workspace', destination = '/workspace', access = 'rw' }]\n";
     fs::write(&config_path, config).unwrap();
     let docs = fixture.root.join("docs with spaces");
     let assets = fixture.root.join("assets");
@@ -606,7 +608,7 @@ fn launch_mounts_enforce_read_only_and_write_through_explicit_destinations() {
     let mut daemon = ChildGuard::spawn(&fixture.socket, &fixture.workspaces, true);
     wait_for_socket(&mut daemon, &fixture.socket);
     let output = isolated_command(env!("CARGO_BIN_EXE_runroom"))
-        .args(["--no-worktree", "--here", "--socket"])
+        .arg("--socket")
         .arg(&fixture.socket)
         .args(["--ro", "../docs with spaces"])
         .args([
@@ -658,7 +660,7 @@ fn cpu_restrictions_confine_foreground_and_descendants_even_after_affinity_reset
         for use_count in [true, false] {
             let fixture = GitFixture::new();
             let mounts = if runtime == "bubblewrap" {
-                "bind_mounts = [{ source = '@workspace', destination = '/workspace', access = 'rw' }]\n"
+                "bind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }, { source = '@workspace', destination = '/workspace', access = 'rw' }]\n"
             } else {
                 ""
             };
@@ -695,7 +697,7 @@ fn cpu_restrictions_confine_foreground_and_descendants_even_after_affinity_reset
 }
 
 #[test]
-fn no_worktree_foreground_uses_exact_directory_without_git_or_herdr_and_confines_files() {
+fn default_foreground_uses_exact_directory_without_git_or_herdr_and_confines_files() {
     let fixture = GitFixture::new();
     let plain = fixture.root.join("plain");
     let nested = fixture.repository.join("nested");
@@ -706,12 +708,12 @@ fn no_worktree_foreground_uses_exact_directory_without_git_or_herdr_and_confines
     fs::write(
         fixture.config_home.join("runroom/config.toml"),
         format!(
-            "runtime = 'bubblewrap'\n[launcher]\nprofile = 'pi'\nname = 'ignored-default-name'\n[launcher.profiles.pi]\nidentity = 'herdr'\nnetwork = 'none'\ncpu_count = 1\n[daemon]\nherdr_socket = '{}'\n",
+            "runtime = 'bubblewrap'\n[launcher.base]\nbind_mounts = [{{ source = '/usr', access = 'ro' }}, {{ source = '/etc', access = 'ro' }}]\n[launcher]\nprofile = 'pi'\n[launcher.profiles.pi]\nidentity = 'herdr'\nnetwork = 'none'\ncpu_count = 1\n[daemon]\nherdr_socket = '{}'\n",
             fixture.root.join("missing-herdr.sock").display()
         ),
     ).expect("write directory profile");
     let probe = format!(
-        "import json,os,pathlib; pathlib.Path('inside.txt').write_text('inside'); print(json.dumps({{'cwd':os.getcwd(),'outside_visible':os.path.exists({:?}),'descriptor':os.path.exists('/runtime/launch.json'),'cpus':sorted(os.sched_getaffinity(0)),'cgroup':pathlib.Path('/proc/self/cgroup').read_text()}}))",
+        "import json,os,pathlib; pathlib.Path('inside.txt').write_text('inside'); print(json.dumps({{'cwd':os.getcwd(),'outside_visible':os.path.exists({:?}),'cpus':sorted(os.sched_getaffinity(0)),'cgroup':pathlib.Path('/proc/self/cgroup').read_text()}}))",
         secret.to_str().expect("UTF-8 fixture")
     );
     let available =
@@ -724,7 +726,7 @@ fn no_worktree_foreground_uses_exact_directory_without_git_or_herdr_and_confines
     for directory in [&plain, &nested] {
         let mut command = isolated_command(env!("CARGO_BIN_EXE_runroom"));
         let output = command
-            .args(["--no-worktree", "--here", "--socket"])
+            .arg("--socket")
             .arg(&fixture.socket)
             .arg("--command")
             .arg(shell_words::join([PYTHON, "-c", &probe]))
@@ -736,7 +738,6 @@ fn no_worktree_foreground_uses_exact_directory_without_git_or_herdr_and_confines
         let observed = probe_output(&output);
         assert_eq!(observed["cwd"], "/workspace");
         assert_eq!(observed["outside_visible"], false);
-        assert_eq!(observed["descriptor"], false);
         assert_eq!(observed["cpus"], serde_json::json!([first_cpu]));
         assert!(observed["cgroup"].as_str().unwrap().contains("/runroom-"));
         assert_eq!(
@@ -752,7 +753,7 @@ fn no_worktree_foreground_uses_exact_directory_without_git_or_herdr_and_confines
 }
 
 #[test]
-fn no_worktree_creates_a_default_session_tab_and_preserves_directory_cpu_and_mount_overrides() {
+fn new_tab_preserves_directory_cpu_and_mount_overrides() {
     let fixture = GitFixture::new();
     let home = fixture.root.join("isolated-home");
     let config_home = home.join(".config");
@@ -763,7 +764,7 @@ fn no_worktree_creates_a_default_session_tab_and_preserves_directory_cpu_and_mou
     fs::write(&herdr_config, "").unwrap();
     fs::write(
         &runroom_config,
-        "runtime = 'bubblewrap'\n[launcher]\nprofile = 'development'\n[launcher.profiles.development]\ncommand = '/usr/bin/python3'\nnetwork = 'none'\ncpu_count = 2\n",
+        "runtime = 'bubblewrap'\n[launcher.base]\nbind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }]\n[launcher]\nprofile = 'development'\n[launcher.profiles.development]\ncommand = '/usr/bin/python3'\nnetwork = 'none'\ncpu_count = 2\n",
     ).unwrap();
     let directory = fixture.root.join("non Git directory");
     fs::create_dir(&directory).unwrap();
@@ -782,7 +783,7 @@ fn no_worktree_creates_a_default_session_tab_and_preserves_directory_cpu_and_mou
     wait_for_socket(&mut daemon, &fixture.socket);
     let probe = "import os,json,pathlib; descriptor=json.loads(pathlib.Path('/runtime/launch.json').read_text()); readonly=pathlib.Path('/granted/read-only'); writable=pathlib.Path('/granted/writable/created'); writable.write_text('routed write'); denied=False\ntry:\n readonly.write_text('forbidden')\nexcept OSError:\n denied=True\np=pathlib.Path('result.tmp'); p.write_text(json.dumps({'cwd':os.getcwd(),'cpus':sorted(os.sched_getaffinity(0)),'workspace':descriptor['workspace'],'grant':readonly.read_text(),'read_only_denied':denied,'written':writable.read_text()})); p.replace('result.json')";
     let output = isolated_command(env!("CARGO_BIN_EXE_runroom"))
-        .args(["--no-worktree", "--socket"])
+        .args(["--new-tab", "--socket"])
         .arg(&fixture.socket)
         .args(["--mount", "read-only grant@/granted/read-only:ro"])
         .args(["-m", "writable grant@/granted/writable:rw"])
@@ -854,7 +855,7 @@ fn no_worktree_creates_a_default_session_tab_and_preserves_directory_cpu_and_mou
 }
 
 #[test]
-fn here_no_worktree_preserves_existing_herdr_pane_and_reports_scoped_child_activity() {
+fn default_preserves_existing_herdr_pane_and_reports_scoped_child_activity() {
     let fixture = GitFixture::new();
     let home = fixture.root.join("isolated-home");
     let config_home = home.join(".config");
@@ -868,7 +869,7 @@ fn here_no_worktree_preserves_existing_herdr_pane_and_reports_scoped_child_activ
     fs::write(
         &runroom_config,
         format!(
-            "runtime = 'bubblewrap'\n[launcher]\nprofile = 'reporter'\n[launcher.profiles.reporter]\nidentity = 'herdr'\nnetwork = 'none'\nbind_mounts = [{{ source = '@workspace', destination = '/workspace', access = 'rw' }}, {{ source = '{}', destination = '/runtime/runroom', access = 'rw' }}]\n",
+            "runtime = 'bubblewrap'\n[launcher.base]\nbind_mounts = [{{ source = '/usr', access = 'ro' }}, {{ source = '/etc', access = 'ro' }}]\n[launcher]\nprofile = 'reporter'\n[launcher.profiles.reporter]\nidentity = 'herdr'\nnetwork = 'none'\nbind_mounts = [{{ source = '@workspace', destination = '/workspace', access = 'rw' }}, {{ source = '{}', destination = '/runtime/runroom', access = 'rw' }}]\n",
             fixture.socket.parent().unwrap().display()
         ),
     ).unwrap();
@@ -899,8 +900,6 @@ fn here_no_worktree_preserves_existing_herdr_pane_and_reports_scoped_child_activ
     let foreground_command = shell_words::join([PYTHON, "-c", &probe]);
     let launch_command = shell_words::join([
         env!("CARGO_BIN_EXE_runroom"),
-        "--here",
-        "--no-worktree",
         "--socket",
         fixture.socket.to_str().unwrap(),
         "--command",
@@ -1265,25 +1264,25 @@ fn herdr_request(socket: &Path, method: &str, params: &Value) -> Value {
 }
 
 #[test]
-fn named_worktree_conflicts_with_no_worktree_but_allows_here() {
+fn legacy_flags_are_rejected_and_named_worktree_allows_current_terminal() {
     let fixture = GitFixture::new();
-    let rejected = isolated_command(env!("CARGO_BIN_EXE_runroom"))
-        .args([
-            "--name",
-            "docs",
-            "--no-worktree",
-            "--here",
-            "--command",
-            "/bin/true",
-        ])
-        .env("XDG_CONFIG_HOME", &fixture.config_home)
-        .current_dir(&fixture.repository)
-        .output()
-        .expect("reject named exact-directory launch");
-    assert_eq!(rejected.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&rejected.stderr);
-    assert!(stderr.contains("--name"), "{stderr}");
-    assert!(stderr.contains("--no-worktree"), "{stderr}");
+    for arguments in [
+        vec!["--name", "docs"],
+        vec!["-n", "docs"],
+        vec!["--no-worktree"],
+        vec!["--here"],
+    ] {
+        let rejected = isolated_command(env!("CARGO_BIN_EXE_runroom"))
+            .args(&arguments)
+            .args(["--command", "/bin/true"])
+            .env("XDG_CONFIG_HOME", &fixture.config_home)
+            .current_dir(&fixture.repository)
+            .output()
+            .expect("reject removed CLI flag");
+        assert_eq!(rejected.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains(arguments[0]), "{stderr}");
+    }
 
     let mut daemon = ChildGuard::spawn(&fixture.socket, &fixture.workspaces, true);
     wait_for_socket(&mut daemon, &fixture.socket);
@@ -1339,7 +1338,7 @@ fn workspace_commands_reject_active_retirement_then_retire_and_repair() {
     let launcher = isolated_command(env!("CARGO_BIN_EXE_runroom"))
         .args(["launcher", "--socket"])
         .arg(&fixture.socket)
-        .args(["--name", "docs", "--command", "/usr/bin/sleep 30"])
+        .args(["--worktree", "docs", "--command", "/usr/bin/sleep 30"])
         .env("XDG_CONFIG_HOME", &fixture.config_home)
         .current_dir(&fixture.repository)
         .stdout(Stdio::piped())
@@ -1429,7 +1428,7 @@ fn no_worktree_instances_at_worktree_root_and_below_block_retirement() {
     fs::create_dir(&descendant).unwrap();
     let client = runroom::HostClient::new(&fixture.socket);
     for directory in [&worktree, &descendant] {
-        let (mut foreground, _) = start_foreground(&fixture, directory, true);
+        let (mut foreground, _) = start_foreground(&fixture, directory);
         let records = client.list_instances(None, 100).unwrap();
         let record = records
             .iter()
@@ -1452,7 +1451,7 @@ fn no_worktree_instances_at_worktree_root_and_below_block_retirement() {
             .unwrap();
         assert!(!foreground.wait_for_exit().status.success());
     }
-    let (mut unrelated, _) = start_foreground(&fixture, &fixture.repository, true);
+    let (mut unrelated, _) = start_foreground(&fixture, &fixture.repository);
     let retired = client
         .retire_workspace(
             fixture.repository.clone(),
@@ -1484,7 +1483,7 @@ fn daemon_and_launcher_share_mode_specific_toml() {
     fs::write(
         config_directory.join("config.toml"),
         format!(
-            "runtime = 'native'\nsocket = '{}'\n\n[launcher]\nname = 'docs'\nprofile = 'probe'\nverbose = true\n\n[launcher.profiles.probe]\ncommand = {}\nnetwork = 'host'\n\n[daemon]\nworkspace_root = '{}'\nverbose = false\n",
+            "runtime = 'native'\nsocket = '{}'\n\n[launcher]\nworktree = 'docs'\nprofile = 'probe'\nverbose = true\n\n[launcher.profiles.probe]\ncommand = {}\nnetwork = 'host'\n\n[daemon]\nworkspace_root = '{}'\nverbose = false\n",
             fixture.socket.display(),
             serde_json::to_string(&configured_command).expect("serialize configured command"),
             fixture.workspaces.display()
@@ -1572,7 +1571,7 @@ fn private_network_setup_failure_never_executes_the_harness() {
     let fixture = GitFixture::new();
     fs::write(
         fixture.config_home.join("runroom/config.toml"),
-        "runtime = 'bubblewrap'\n[launcher]\nprofile = 'private'\n[launcher.profiles.private]\nnetwork = 'private'\nbind_mounts = [{ source = '@workspace', destination = '/workspace', access = 'rw' }]\n",
+        "runtime = 'bubblewrap'\n[launcher.base]\nbind_mounts = [{ source = '/usr', access = 'ro' }, { source = '/etc', access = 'ro' }]\n[launcher]\nprofile = 'private'\n[launcher.profiles.private]\nnetwork = 'private'\nbind_mounts = [{ source = '@workspace', destination = '/workspace', access = 'rw' }]\n",
     ).unwrap();
     let mut daemon = ChildGuard::spawn(&fixture.socket, &fixture.workspaces, true);
     wait_for_socket(&mut daemon, &fixture.socket);
@@ -1582,7 +1581,7 @@ fn private_network_setup_failure_never_executes_the_harness() {
         "from pathlib import Path; Path('/workspace/unexpected-start').write_text('started')",
     ]);
     let output = isolated_command(env!("CARGO_BIN_EXE_runroom"))
-        .args(["--here", "--no-worktree", "--socket"])
+        .arg("--socket")
         .arg(&fixture.socket)
         .args(["-c", &command])
         .env("XDG_CONFIG_HOME", &fixture.config_home)
@@ -1678,7 +1677,7 @@ fn run_probe(
 ) -> (u32, Output) {
     let mut command = isolated_command(env!("CARGO_BIN_EXE_runroom"));
     command
-        .args(["launcher", "--here"])
+        .arg("launcher")
         .arg("--socket")
         .arg(&fixture.socket)
         .current_dir(current_directory)
@@ -1689,7 +1688,7 @@ fn run_probe(
         command.arg("--verbose");
     }
     if let Some(name) = name {
-        command.arg("--name").arg(name);
+        command.arg("--worktree").arg(name);
     }
     let command_line = probe_command(arguments);
     if verbose {
@@ -1738,25 +1737,18 @@ fn workspace_command(fixture: &GitFixture, arguments: &[&str]) -> Output {
         .expect("run workspace command")
 }
 
-fn start_foreground(
-    fixture: &GitFixture,
-    directory: &Path,
-    no_worktree: bool,
-) -> (ChildGuard, Value) {
+fn start_foreground(fixture: &GitFixture, directory: &Path) -> (ChildGuard, Value) {
     let script = format!("{PROBE}; sys.stdout.flush(); import time; time.sleep(30)");
     let mut command = isolated_command(env!("CARGO_BIN_EXE_runroom"));
     command
         .args(["launcher", "--socket"])
         .arg(&fixture.socket)
-        .args(["--here", "--command"])
+        .arg("--command")
         .arg(shell_words::join([PYTHON, "-c", &script]))
         .env("XDG_CONFIG_HOME", &fixture.config_home)
         .current_dir(directory)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if no_worktree {
-        command.arg("--no-worktree");
-    }
     let mut foreground = ChildGuard(Some(command.spawn().unwrap()));
     let stdout = foreground.0.as_mut().unwrap().stdout.take().unwrap();
     let mut line = String::new();
@@ -1898,6 +1890,8 @@ impl ChildGuard {
             .arg(socket_path)
             .arg("--workspace-root")
             .arg(workspace_root)
+            .arg("--herdr-socket")
+            .arg(workspace_root.join("unavailable-herdr.sock"))
             .arg("--state-file")
             .arg(
                 workspace_root
@@ -1929,6 +1923,8 @@ impl ChildGuard {
                     .expect("config home parent")
                     .join("state/instances.json"),
             )
+            .arg("--herdr-socket")
+            .arg(config_home.join("unavailable-herdr.sock"))
             .env("XDG_CONFIG_HOME", config_home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

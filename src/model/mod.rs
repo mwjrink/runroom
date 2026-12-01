@@ -8,8 +8,8 @@ mod workspace;
 
 pub use identity::{InstanceId, ProcessId, ProjectId, UserId, WorkspaceName};
 pub use instance::{
-    ActivityState, ActivityUpdate, AgentSession, HerdrContext, InstanceRecord, InstanceState,
-    SessionAgent, StopMode,
+    ActivityState, ActivityUpdate, FreezerState, HerdrContext, InstanceRecord, InstanceState,
+    StopMode,
 };
 pub use launch::{
     BindAccess, BindMount, BindMountSource, DeviceMount, EnvironmentVariable, ForegroundCommand,

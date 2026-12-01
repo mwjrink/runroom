@@ -20,6 +20,29 @@ pub enum InstanceState {
     Failed,
 }
 
+/// Authoritative cgroup suspension state, independent of workload activity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FreezerState {
+    #[default]
+    Thawed,
+    Freezing,
+    Frozen,
+    Thawing,
+}
+
+impl FreezerState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thawed => "thawed",
+            Self::Freezing => "freezing",
+            Self::Frozen => "frozen",
+            Self::Thawing => "thawing",
+        }
+    }
+}
+
 /// Durable registration joining an instance to its workspace and managed scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstanceRecord {
@@ -34,13 +57,14 @@ pub struct InstanceRecord {
     pub limits: ResourceLimits,
     pub leader: ProcessId,
     pub state: InstanceState,
+    pub freezer_state: FreezerState,
     pub activity: Option<ActivityUpdate>,
     pub herdr: Option<HerdrContext>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
-/// User-visible workload activity forwarded to Herdr.
+/// User-visible workload activity stored locally and optionally forwarded to Herdr.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivityState {
     Working,
@@ -53,22 +77,8 @@ pub enum ActivityState {
 pub struct ActivityUpdate {
     pub state: ActivityState,
     pub message: Option<String>,
-    pub session: Option<AgentSession>,
-}
-
-/// Root coding-agent session reference reported from the supervised scope.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentSession {
-    pub agent: SessionAgent,
-    pub reference: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionAgent {
-    Pi,
-    Omp,
+    /// Adapter-private metadata; the field name is retained for wire v2 compatibility.
+    pub session: Option<serde_json::Value>,
 }
 
 /// Requested shutdown behavior for one supervised instance.

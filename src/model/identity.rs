@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ProjectId(pub String);
 
-/// Human-supplied workspace name from `runroom --name <NAME>`.
+/// Human-supplied workspace name from `runroom --worktree <NAME>`.
 ///
 /// Transport parsing will validate this value before constructing launch state.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

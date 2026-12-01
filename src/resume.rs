@@ -129,11 +129,14 @@ fn editable_launch_command(args: &LauncherArgs) -> Result<String, Box<dyn Error>
     if let Some(socket) = socket {
         option("--socket", socket.as_os_str().to_owned());
     }
-    if let Some(name) = &args.name {
-        option("--name", name.as_str().into());
+    if let Some(name) = &args.worktree {
+        option("--worktree", name.as_str().into());
     }
     if let Some(profile) = &args.profile {
         option("--profile", profile.as_str().into());
+    }
+    if let Some(adapter) = args.harness_adapter {
+        option("--harness-adapter", adapter.as_str().into());
     }
     if let Some(directory) = &args.workspace_directory {
         option("--workspace-directory", directory.as_str().into());
@@ -175,11 +178,13 @@ fn editable_launch_command(args: &LauncherArgs) -> Result<String, Box<dyn Error>
         // This is deliberately one opaque argument. Harness selectors and quoting are untouched.
         option("--command", command.as_str().into());
     }
-    if args.here {
-        words.push("--here".into());
+    if args.rpc {
+        words.push("--rpc".into());
+    } else if args.no_rpc {
+        words.push("--no-rpc".into());
     }
-    if args.no_worktree {
-        words.push("--no-worktree".into());
+    if args.new_tab {
+        words.push("--new-tab".into());
     }
     if args.verbose {
         words.push("--verbose".into());
@@ -205,8 +210,6 @@ mod tests {
     fn restored(hash: Option<&str>) -> LauncherArgs {
         let mut arguments = vec![
             "runroom",
-            "--here",
-            "--no-worktree",
             "--command",
             "omp --resume 'opaque session' --flag=\"a'b\"",
         ];
@@ -315,9 +318,9 @@ mod tests {
             "custom profile",
             "--workspace-directory",
             "original project",
-            "--name",
+            "--worktree",
             "workspace 'name'",
-            "--here",
+            "--new-tab",
             "--network",
             "private",
             "--publish",
@@ -351,13 +354,13 @@ mod tests {
         assert_eq!(normal.socket, args.socket);
         assert_eq!(normal.profile, args.profile);
         assert_eq!(normal.workspace_directory, args.workspace_directory);
-        assert_eq!(normal.name, args.name);
+        assert_eq!(normal.worktree, args.worktree);
         assert_eq!(normal.mounts, args.mounts);
         assert_eq!(normal.read_only, args.read_only);
         assert_eq!(normal.network, args.network);
         assert_eq!(normal.publish, args.publish);
         assert_eq!(normal.cpu_cores, args.cpu_cores);
-        assert!(normal.here && normal.verbose);
+        assert!(normal.new_tab && normal.verbose);
         assert!(normal.resume.is_none() && normal.continuation_token.is_none());
         assert!(normal.restore_args.is_none() && normal.config_hash.is_none());
         assert!(normal.herdr_agent.is_none());
@@ -368,7 +371,7 @@ mod tests {
         for command in ["-opaque --resume", ""] {
             let args = LauncherArgs {
                 profile: Some("-profile".to_owned()),
-                name: Some("-workspace".to_owned()),
+                worktree: Some("-workspace".to_owned()),
                 socket: Some(PathBuf::from("-socket")),
                 read_only: vec![PathBuf::from("-file")],
                 mounts: vec!["-source@/destination:ro".to_owned()],
@@ -381,7 +384,7 @@ mod tests {
             .unwrap()
             .launcher;
             assert_eq!(normal.profile, args.profile);
-            assert_eq!(normal.name, args.name);
+            assert_eq!(normal.worktree, args.worktree);
             assert_eq!(normal.socket, args.socket);
             assert_eq!(normal.read_only, args.read_only);
             assert_eq!(normal.mounts, args.mounts);
