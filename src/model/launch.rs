@@ -161,7 +161,7 @@ pub struct RuntimePolicy {
 }
 
 /// Resource settings applied to one supervised process tree.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct ResourceLimits {
     pub memory_max_bytes: Option<u64>,
     pub tasks_max: Option<u64>,

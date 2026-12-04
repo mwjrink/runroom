@@ -274,14 +274,25 @@ enum InstanceCommand {
         after: Option<String>,
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=100))]
         limit: u16,
+        /// Print the full records as a JSON array.
+        #[arg(long)]
+        json: bool,
     },
     /// Show one registered instance.
-    Get { id: String },
+    Get {
+        id: String,
+        /// Print the full record as JSON, or null if not found.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop one registered instance process tree.
     Stop {
         id: String,
         #[arg(long, value_enum, default_value_t = StopModeArg::Graceful)]
         mode: StopModeArg,
+        /// Print the resulting full record as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Suspend every process contained by one registered instance.
     Freeze { id: String },
@@ -602,20 +613,31 @@ fn run_instance_command(args: InstanceArgs) -> Result<(), Box<dyn Error>> {
     let socket = control_socket(args.socket, &file)?;
     let client = HostClient::new(socket);
     match args.command {
-        InstanceCommand::List { after, limit } => {
-            for instance in client.list_instances(after.map(InstanceId), limit)? {
-                print_instance(&instance);
+        InstanceCommand::List { after, limit, json } => {
+            let instances = client.list_instances(after.map(InstanceId), limit)?;
+            if json {
+                print_json(&instances)?;
+            } else {
+                for instance in &instances {
+                    print_instance(instance);
+                }
             }
         }
-        InstanceCommand::Get { id } => {
-            let instance = client
-                .get_instance(InstanceId(id))?
-                .ok_or("instance does not exist")?;
-            print_instance(&instance);
+        InstanceCommand::Get { id, json } => {
+            let instance = client.get_instance(InstanceId(id))?;
+            if json {
+                print_json(&instance)?;
+            } else {
+                print_instance(instance.as_ref().ok_or("instance does not exist")?);
+            }
         }
-        InstanceCommand::Stop { id, mode } => {
+        InstanceCommand::Stop { id, mode, json } => {
             let instance = client.stop_instance(InstanceId(id), mode.into())?;
-            print_instance(&instance);
+            if json {
+                print_json(&instance)?;
+            } else {
+                print_instance(&instance);
+            }
         }
         InstanceCommand::Freeze { id } => {
             let instance = client.freeze_instance(InstanceId(id))?;
@@ -782,6 +804,14 @@ fn run_services(
             Ok(Some(configuration))
         }
     }
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<(), Box<dyn Error>> {
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut stdout, value)?;
+    writeln!(stdout)?;
+    stdout.flush()?;
+    Ok(())
 }
 
 fn print_instance(instance: &InstanceRecord) {

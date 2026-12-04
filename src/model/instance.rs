@@ -3,7 +3,7 @@
 use super::{InstanceId, ProcessId, ResolvedWorkspace, ResourceLimits};
 
 /// Verified Herdr identity supplied by the foreground launcher.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct HerdrContext {
     pub workspace_id: Option<String>,
     pub pane_id: Option<String>,
@@ -11,7 +11,8 @@ pub struct HerdrContext {
 }
 
 /// Observable lifecycle state reported by the daemon.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InstanceState {
     Starting,
     Running,
@@ -44,7 +45,7 @@ impl FreezerState {
 }
 
 /// Durable registration joining an instance to its workspace and managed scope.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct InstanceRecord {
     pub id: InstanceId,
     pub scope_handle: String,
@@ -65,7 +66,8 @@ pub struct InstanceRecord {
 }
 
 /// User-visible workload activity stored locally and optionally forwarded to Herdr.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActivityState {
     Working,
     Idle,
@@ -73,7 +75,7 @@ pub enum ActivityState {
 }
 
 /// Activity update attributed from the caller's supervised process scope.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct ActivityUpdate {
     pub state: ActivityState,
     pub message: Option<String>,

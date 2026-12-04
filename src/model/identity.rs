@@ -3,7 +3,7 @@
 use std::num::NonZeroU32;
 
 /// Canonical identity assigned by the selected workspace backend.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 pub struct ProjectId(pub String);
 
 /// Human-supplied workspace name from `runroom --worktree <NAME>`.
@@ -13,11 +13,11 @@ pub struct ProjectId(pub String);
 pub struct WorkspaceName(pub String);
 
 /// Unique identity for one launched foreground process tree.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 pub struct InstanceId(pub String);
 
 /// Operating-system process ID obtained from the local socket peer.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
 pub struct ProcessId(pub NonZeroU32);
 
 /// Operating-system user ID obtained from the local socket peer.

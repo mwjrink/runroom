@@ -331,6 +331,14 @@ The optional `session` body field retains its version-2 name but contains adapte
 
 Pi/OMP companions report root interactive activity, questions, completion, failures, and conversation references; OMP additionally reports approvals. Nested/non-interactive sessions do not claim the pane. Their extensions use stable named paths, leaving projected host extensions visible and sibling settings/authentication/session directories under the configured persistence policy.
 
+## Instance JSON output
+
+Add `--json` after `instance list`, `instance get`, or `instance stop` to print full instance records, including the original `replay_arguments` array. Diagnostics stay on stderr. Workspace paths are strings when valid UTF-8 and byte arrays otherwise.
+
+- `list --limit 100 --json` returns an array in instance ID order. Pass `--after LAST_ID` for the next page; stop when the array is empty.
+- `get INSTANCE_ID --json` returns a record or `null` if the ID is missing. Daemon and connection errors still exit nonzero.
+- `stop INSTANCE_ID --mode force --json` returns the resulting record. It can still be `stopping`; poll `get` if you need to wait for a terminal state.
+
 ## Instance suspension
 
 ```sh
